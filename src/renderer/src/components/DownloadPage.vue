@@ -70,6 +70,8 @@ async function cancel(jobId: string): Promise<void> {
       <button v-if="doneList.length" class="ghost" @click="store.clearDone()">清除已完成</button>
     </header>
 
+    <div v-if="store.qqPausedReason" class="paused-banner">{{ store.qqPausedReason }}</div>
+
     <div class="dtabs">
       <button :class="{ active: dtab === 'all' }" @click="dtab = 'all'">全部（{{ store.queue.length }}）</button>
       <button :class="{ active: dtab === 'active' }" @click="dtab = 'active'">下载中（{{ active.length }}）</button>
@@ -113,6 +115,14 @@ async function cancel(jobId: string): Promise<void> {
 .download-page { display: flex; flex-direction: column; gap: 10px; }
 .top { display: flex; align-items: center; gap: 12px; }
 .top h2 { font-size: 18px; margin: 0; }
+.paused-banner {
+  font-size: 13px;
+  color: #8a6100;
+  background: #fff7e0;
+  border: 1px solid #f0d58a;
+  border-radius: 8px;
+  padding: 9px 12px;
+}
 .dtabs { display: flex; gap: 6px; }
 .dtabs button {
   padding: 5px 18px;

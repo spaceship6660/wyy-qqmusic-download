@@ -60,7 +60,21 @@ async function startServer(delayMs = 0, failFirst: Record<string, number> = {}) 
  * 网易云直链按「请求 br + 是否挂 MUSIC_U」核发档位（匿名问无损也只回 320k，与线上实测一致），
  * 这样账户/匿名两次解析能给出不同档，降级与改道的落档回显才测得出来。
  */
-function makeFetchImpl(opts: { port: number; purls?: string[]; detailBroken?: boolean; searchHits?: any[]; deadVkey?: boolean; neDeadUrl?: boolean; loginExpired?: boolean; detailSizes?: Record<string, number>; coverBytes?: Buffer }) {
+interface FetchOpts {
+  port: number
+  purls?: string[]
+  detailBroken?: boolean
+  searchHits?: any[]
+  deadVkey?: boolean
+  neDeadUrl?: boolean
+  loginExpired?: boolean
+  /** 探活响应延迟（模拟「探活在途中用户重新登录」的竞态） */
+  loginDelayMs?: number
+  detailSizes?: Record<string, number>
+  coverBytes?: Buffer
+}
+
+function makeFetchImpl(opts: FetchOpts) {
   let vkeyCalls = 0
   // 该 mock「曲目」登记的档位：由 detailSizes 推出；未指定则视为全档存在（不影响既有用例）
   const tierOf = (fn: string): string | undefined =>
@@ -166,8 +180,11 @@ function makeFetchImpl(opts: { port: number; purls?: string[]; detailBroken?: bo
       }
       if (body.req?.method === 'GetLoginUserInfo') {
         // 凭证校验探活：loginExpired 时回业务码 1000（等价 luren-dc LoginAuthExpiredError），
-        // 否则回 code=0 表示会话有效（此时下载失败属「该曲无下载版权/权益」，不该报过期）
-        const payload = opts.loginExpired
+        // 否则回 code=0 表示会话有效（此时下载失败属「该曲无下载版权/权益」，不该报过期）。
+        // 结论在请求到达时定下（延迟期间翻转开关不影响本次响应，才能复现「旧凭证的迟到结论」）。
+        const expired = !!opts.loginExpired
+        if (opts.loginDelayMs) await new Promise((r) => setTimeout(r, opts.loginDelayMs))
+        const payload = expired
           ? { req: { code: 1000 } }
           : { req: { code: 0, data: { nickname: 'tester' } } }
         return new Response(JSON.stringify(payload), { status: 200 })
@@ -190,8 +207,10 @@ interface Env {
   server: http.Server
   recorded: string[]   // 下载源实际收到的路径
   debugLog?: string    // 仅当 makeEnv 传了 debugLogFile 时存在（断言诊断日志用）
-  events: { start: number; done: number; failed: number; active: number; peak: number; donePaths: string[]; doneAnon: Array<boolean | undefined>; doneDowngraded: Array<boolean | undefined>; doneFinalQuality: Array<Quality | undefined>; failedErrors: string[]; startIds: string[]; failedIds: string[] }
+  events: { start: number; done: number; failed: number; active: number; peak: number; donePaths: string[]; doneAnon: Array<boolean | undefined>; doneDowngraded: Array<boolean | undefined>; doneFinalQuality: Array<Quality | undefined>; failedErrors: string[]; startIds: string[]; failedIds: string[]; paused: number; resumed: number; authChanged: number }
   fetchMock: ReturnType<typeof vi.fn>
+  /** mock 的可变开关：用例中途翻转（如「重新登录后服务端恢复」） */
+  fetchOpts: FetchOpts
 }
 
 const envs: Env[] = []
@@ -212,11 +231,12 @@ const closeServer = (server: http.Server): Promise<void> =>
 
 afterEach(async () => {
   const list = envs.splice(0)
+  for (const e of list) e.app.dispose()
   await Promise.all(list.map((e) => closeServer(e.server)))
   for (const e of list) fs.rmSync(e.dir, { recursive: true, force: true })
 })
 
-async function makeEnv(opts: { concurrency?: number; delayMs?: number; detailBroken?: boolean; purls?: string[]; lyricMode?: string; searchHits?: any[]; deadVkey?: boolean; failFirst?: Record<string, number>; neDeadUrl?: boolean; loginExpired?: boolean; detailSizes?: Record<string, number>; neCdnFallbackUrls?: (url: string) => string[]; coverBytes?: Buffer; debugLogFile?: boolean } = {}): Promise<Env> {
+async function makeEnv(opts: { concurrency?: number; delayMs?: number; detailBroken?: boolean; purls?: string[]; lyricMode?: string; searchHits?: any[]; deadVkey?: boolean; failFirst?: Record<string, number>; neDeadUrl?: boolean; loginExpired?: boolean; loginDelayMs?: number; detailSizes?: Record<string, number>; neCdnFallbackUrls?: (url: string) => string[]; coverBytes?: Buffer; debugLogFile?: boolean; sessionCheckMs?: number } = {}): Promise<Env> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'app-t10-'))
   const dl = path.join(dir, 'dl')
   fs.writeFileSync(
@@ -224,15 +244,17 @@ async function makeEnv(opts: { concurrency?: number; delayMs?: number; detailBro
     JSON.stringify({ concurrency: opts.concurrency ?? 2, downloadDir: dl, lyricMode: opts.lyricMode ?? 'none' }),
   )
   const { server, port, recorded } = await startServer(opts.delayMs ?? 0, opts.failFirst ?? {})
-  const fetchImpl = makeFetchImpl({ port, purls: opts.purls, detailBroken: opts.detailBroken, searchHits: opts.searchHits, deadVkey: opts.deadVkey, neDeadUrl: opts.neDeadUrl, loginExpired: opts.loginExpired, detailSizes: opts.detailSizes, coverBytes: opts.coverBytes })
+  const fetchOpts: FetchOpts = { port, purls: opts.purls, detailBroken: opts.detailBroken, searchHits: opts.searchHits, deadVkey: opts.deadVkey, neDeadUrl: opts.neDeadUrl, loginExpired: opts.loginExpired, loginDelayMs: opts.loginDelayMs, detailSizes: opts.detailSizes, coverBytes: opts.coverBytes }
+  const fetchImpl = makeFetchImpl(fetchOpts)
   // 诊断日志：附属文件（cover/cue）写失败只进这里，不进事件流——要断言「失败没被吞掉」只能读文件
   const debugLog = opts.debugLogFile ? path.join(dir, 'dbg.log') : undefined
-  const events = { start: 0, done: 0, failed: 0, active: 0, peak: 0, donePaths: [] as string[], doneAnon: [] as Array<boolean | undefined>, doneDowngraded: [] as Array<boolean | undefined>, doneFinalQuality: [] as Array<Quality | undefined>, failedErrors: [] as string[], startIds: [] as string[], failedIds: [] as string[] }
+  const events = { start: 0, done: 0, failed: 0, active: 0, peak: 0, donePaths: [] as string[], doneAnon: [] as Array<boolean | undefined>, doneDowngraded: [] as Array<boolean | undefined>, doneFinalQuality: [] as Array<Quality | undefined>, failedErrors: [] as string[], startIds: [] as string[], failedIds: [] as string[], paused: 0, resumed: 0, authChanged: 0 }
   const app = createApp({
     userDataDir: dir,
     fetchImpl,
     neCdnFallbackUrls: opts.neCdnFallbackUrls,
     debugLogFile: debugLog,
+    sessionCheckMs: opts.sessionCheckMs ?? 0,
     emitEvent: (ch, payload) => {
       const p = payload as { id?: string; outputPath?: string; anonFallback?: boolean; downgraded?: boolean; finalQuality?: Quality; error?: string }
       if (ch === 'dl:jobStart') {
@@ -255,9 +277,12 @@ async function makeEnv(opts: { concurrency?: number; delayMs?: number; detailBro
         if (p.error) events.failedErrors.push(p.error)
         if (p.id) events.failedIds.push(p.id)
       }
+      if (ch === 'dl:paused') events.paused++
+      if (ch === 'dl:resumed') events.resumed++
+      if (ch === 'qq:authChanged') events.authChanged++
     },
   })
-  const env: Env = { app, dir, dl, server, recorded, debugLog: debugLog, events, fetchMock: fetchImpl as unknown as ReturnType<typeof vi.fn> }
+  const env: Env = { app, dir, dl, server, recorded, debugLog: debugLog, events, fetchMock: fetchImpl as unknown as ReturnType<typeof vi.fn>, fetchOpts }
   envs.push(env)
   return env
 }
@@ -612,15 +637,96 @@ describe('createApp runner 装配（T10 评审修复）', () => {
     expect(env.events.failedErrors.some((m) => /会员|付费/.test(m) === false && /未拿到可播放/.test(m))).toBe(true)
   })
 
-  it('R4: 账户身份全档空 purl + 探活判定过期 → 报「登录已过期」，authStatus.sessionExpired=true', async () => {
+  it('R4: 探活判定过期 → 不产生失败行，QQ 队列暂停；重新登录后自动续下', async () => {
     const env = await makeEnv({ deadVkey: true, loginExpired: true })
-    expect(env.app.authImportCookie('uin=o123; qqmusic_uin=o123; qm_keyst=q; qqmusic_key=k')).toBe(true)
-    env.app.enqueue({ tracks: [track('q9', '绿钻歌')], quality: 'flac', source: 'qq' })
-    await waitFor(() => env.events.failed >= 1)
-    expect(env.app.authStatus().sessionExpired).toBe(true)
-    // 重新导入凭证清标记
-    expect(env.app.authImportCookie('uin=o123; qqmusic_uin=o123; qm_keyst=q; qqmusic_key=k')).toBe(true)
+    const valid = 'uin=o123; qqmusic_uin=o123; qm_keyst=q; qqmusic_key=k'
+    expect(env.app.authImportCookie(valid)).toBe(true)
+    env.app.enqueue({
+      tracks: [track('q9', '绿钻歌'), track('q9b', '绿钻歌2')],
+      quality: '320',
+      source: 'qq',
+    })
+    await waitFor(() => env.app.authStatus().sessionExpired)
+    // 给在途任务/回队留出落定窗口：暂停不是失败，也不该有取消行
+    await new Promise((r) => setTimeout(r, 100))
+    expect(env.events.failed).toBe(0)
+    expect(env.events.done).toBe(0)
+    expect(env.events.paused).toBe(1) // 暂停广播只发一次
+    // 服务端与凭证恢复 → 重新导入触发自动续下
+    env.fetchOpts.loginExpired = false
+    env.fetchOpts.deadVkey = false
+    expect(env.app.authImportCookie(valid)).toBe(true)
     expect(env.app.authStatus().sessionExpired).toBe(false)
+    await waitFor(() => env.events.done >= 2)
+    expect(env.events.failed).toBe(0)
+    expect(env.events.resumed).toBe(1)
+  })
+
+  it('R4b2: 定时/主动探活在空闲时发现失效；已判失效不再重复打接口', async () => {
+    const env = await makeEnv({ loginExpired: true })
+    const valid = 'uin=o123; qqmusic_uin=o123; qm_keyst=q; qqmusic_key=k'
+    const probes = (): number =>
+      env.fetchMock.mock.calls.filter(([input, init]) =>
+        String(input).includes('musicu.fcg') &&
+        String((init as RequestInit | undefined)?.body ?? '').includes('GetLoginUserInfo'),
+      ).length
+    expect(env.app.authImportCookie(valid)).toBe(true)
+    expect(await env.app.checkQqSession()).toBe('expired')
+    expect(env.app.authStatus().sessionExpired).toBe(true)
+    const n = probes()
+    expect(n).toBeGreaterThan(0)
+    // 已判失效：不再撞同一个过期凭证
+    expect(await env.app.checkQqSession()).toBe('expired')
+    expect(probes()).toBe(n)
+    // 重新登录清标记，下一轮探活恢复
+    env.fetchOpts.loginExpired = false
+    expect(env.app.authImportCookie(valid)).toBe(true)
+    expect(await env.app.checkQqSession()).toBe('alive')
+    expect(env.app.authStatus().sessionExpired).toBe(false)
+  })
+
+  it('R4b3: 定时器周期性主动探活（不等下载失败才发现）', async () => {
+    const env = await makeEnv({ loginExpired: true, sessionCheckMs: 25 })
+    expect(env.app.authImportCookie('uin=o123; qqmusic_uin=o123; qm_keyst=q; qqmusic_key=k')).toBe(true)
+    await waitFor(() => env.app.authStatus().sessionExpired, 3000)
+    expect(env.events.failed).toBe(0)
+  })
+
+  it('R4b4: 匿名下载身份不做登录探活，也不会因登录过期暂停下载', async () => {
+    const env = await makeEnv({ loginExpired: true })
+    env.app.settingsSet({ qqIdentity: 'anon' })
+    expect(env.app.authImportCookie('uin=o123; qqmusic_uin=o123; qm_keyst=q; qqmusic_key=k')).toBe(true)
+    expect(await env.app.checkQqSession()).toBe('skipped')
+    expect(env.app.authStatus().sessionExpired).toBe(false)
+  })
+
+  it('R4b5: 探活期间重新登录 → 旧凭证的迟到结论作废，不得再把队列暂停', async () => {
+    const env = await makeEnv({ loginExpired: true, loginDelayMs: 120 })
+    const valid = 'uin=o123; qqmusic_uin=o123; qm_keyst=q; qqmusic_key=k'
+    expect(env.app.authImportCookie(valid)).toBe(true)
+    const pending = env.app.checkQqSession() // 旧凭证的探活在途
+    await new Promise((r) => setTimeout(r, 30))
+    env.fetchOpts.loginExpired = false
+    expect(env.app.authImportCookie(valid)).toBe(true) // 期间重新登录：凭证代号 +1
+    expect(await pending).toBe('skipped') // 旧结论作废
+    expect(env.app.authStatus().sessionExpired).toBe(false)
+    expect(env.events.paused).toBe(0)
+  })
+
+  it('R4b6: 过期暂停后切匿名身份 → QQ 队列恢复下载，登录失效提示保留', async () => {
+    const env = await makeEnv({ deadVkey: true, loginExpired: true })
+    const valid = 'uin=o123; qqmusic_uin=o123; qm_keyst=q; qqmusic_key=k'
+    expect(env.app.authImportCookie(valid)).toBe(true)
+    env.app.enqueue({ tracks: [track('qa'), track('qb')], quality: '320', source: 'qq' })
+    await waitFor(() => env.app.authStatus().sessionExpired)
+    await new Promise((r) => setTimeout(r, 100))
+    expect(env.events.failed).toBe(0)
+    env.fetchOpts.deadVkey = false // 服务端恢复（匿名也能下）
+    env.app.settingsSet({ qqIdentity: 'anon' })
+    await waitFor(() => env.events.done >= 2)
+    expect(env.events.failed).toBe(0)
+    expect(env.app.authStatus().sessionExpired).toBe(true) // 登录确实过期，提示不因改匿名而消失
+    expect(env.events.resumed).toBe(1)
   })
 
   it('R4b: 凭证有效的全档空 purl → 不误报过期（保留「无版权/权益不足」语义）', async () => {

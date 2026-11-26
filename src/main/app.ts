@@ -40,6 +40,8 @@ export interface AppDeps {
   /** 网易云 403 时的同 URL 备用节点候选生成器（默认 cdnFallbackUrls）。
    *  网易云会轮换 CDN 节点，留出「不改码即可调整节点表」的口子；测试亦用它注入本地端点。 */
   neCdnFallbackUrls?: (url: string) => string[]
+  /** QQ 登录态主动探活间隔（ms；0=关闭定时器，测试用）。默认 2 分钟。 */
+  sessionCheckMs?: number
 }
 
 /** 封面 mime 按魔数嗅探（T8 评审项：不硬编码 jpeg；PNG 89 50 4E 47 / JPEG FF D8 FF） */
@@ -345,12 +347,16 @@ export function createApp(deps: AppDeps) {
   }
 
   // QQ 登录态失效标记：置位后 authStatus 带 sessionExpired，UI 提示重新登录。
-  // 触发：账户身份下载取不到直链时，用一个需要登录的接口探活（能通=确实没版权，不通=会话过期）。
+  // 触发：账户身份下载取不到直链时探活（能通=确实没版权，不通=会话过期），或定时主动探活。
   let qqSessionExpired = false
   // 最近一次探活判定“会话存活”的时间：60s 内同账号再失败直接沿用结论，不再重复打需登录接口
   // （否则账号能下少数歌、大批量失败时每首失败都多打一次探测，失败越多请求越多）
   let qqSessionAliveAt = 0
+  // 凭证代号：登录/导入/退出时自增。探活是异步的，若期间换了凭证，旧请求的过期结论必须作废，
+  // 否则「用户刚重新登录成功」会被一个迟到的旧凭证探活结果再次暂停队列。
+  let qqAuthGen = 0
   const QQ_SESSION_PROBE_TTL_MS = 60_000
+  const QQ_SESSION_PAUSED_REASON = 'QQ 登录已过期，QQ 下载已暂停；重新登录后自动继续'
   async function qqSessionAlive(): Promise<boolean> {
     const s = auth.getStatus()
     const uin = s.uin?.replace(/^o/i, '') ?? ''
@@ -377,6 +383,75 @@ export function createApp(deps: AppDeps) {
       }
     }
     return true
+  }
+
+  const qqAuthPayload = () => {
+    const s = auth.getStatus()
+    return {
+      loggedIn: s.state === 'loggedIn',
+      uin: s.uin,
+      hasEncUin: !!auth.getEncHostUin(),
+      loginMethod: auth.getLoginMethod(),
+      sessionExpired: qqSessionExpired,
+      diagLog: deps.debugLogFile ?? '',
+    }
+  }
+
+  /** 登录态失效/恢复的唯一收口：翻面时广播，UI 不必等到下一次 auth:status 轮询。 */
+  const setQqSessionExpired = (next: boolean, trigger: string): void => {
+    if (qqSessionExpired === next) return
+    qqSessionExpired = next
+    if (next) {
+      qqSessionAliveAt = 0
+      dbgFile?.(`QQ 会话失效（${trigger}）：暂停 QQ 下载，等待重新登录`)
+    } else {
+      dbgFile?.(`QQ 会话恢复（${trigger}）：QQ 下载继续`)
+    }
+    emitEvent('qq:authChanged', qqAuthPayload())
+  }
+
+  /** 探活确认失效后的统一动作：置位 + 暂停 QQ 来源（在途回队、排队不动），等重新登录恢复。 */
+  const pauseQqDownloads = (reason = QQ_SESSION_PAUSED_REASON): void => {
+    queue.pause('qq', reason)
+  }
+
+  /**
+   * 主动探活（启动后一次 + 定时器周期调用）。只在「已登录 + 账户下载身份」时打接口；
+   * 已判失效则不再请求（等登录动作清标记），避免每轮都去撞同一个过期凭证。
+   */
+  let qqCheckBusy = false
+  async function checkQqSession(): Promise<'alive' | 'expired' | 'skipped'> {
+    const s = auth.getStatus()
+    if (s.state !== 'loggedIn' || settings.qqIdentity !== 'account') return 'skipped'
+    if (qqSessionExpired) return 'expired'
+    if (Date.now() - qqSessionAliveAt < QQ_SESSION_PROBE_TTL_MS) return 'alive'
+    if (qqCheckBusy) return 'skipped'
+    qqCheckBusy = true
+    try {
+      const gen = qqAuthGen
+      const alive = await qqSessionAlive()
+      if (!alive) {
+        // 探活期间换了凭证 / 切了匿名身份：旧结论作废，不能把刚登录的用户又暂停掉
+        if (gen !== qqAuthGen) return 'skipped'
+        if (auth.getStatus().state !== 'loggedIn' || settings.qqIdentity !== 'account') return 'skipped'
+        setQqSessionExpired(true, '定时检查')
+        pauseQqDownloads()
+        return 'expired'
+      }
+      qqSessionAliveAt = Date.now()
+      return 'alive'
+    } finally {
+      qqCheckBusy = false
+    }
+  }
+
+  const SESSION_CHECK_MS = deps.sessionCheckMs ?? 120_000
+  let sessionTimer: ReturnType<typeof setInterval> | null = null
+  if (SESSION_CHECK_MS > 0) {
+    sessionTimer = setInterval(() => {
+      void checkQqSession().catch((e) => dbgFile?.(`QQ 定时探活异常：${e instanceof Error ? e.message : String(e)}`))
+    }, SESSION_CHECK_MS)
+    sessionTimer.unref?.()
   }
 
   const queue = new DownloadQueue({
@@ -416,21 +491,32 @@ export function createApp(deps: AppDeps) {
           fetchDetail: () => getTrackDetail(qc, job.track.id),
           fetchLyrics: () => fetchLyric(qc, job.track.id),
         }, signal)
-        if (qc === client && settings.qqIdentity === 'account') { qqSessionExpired = false; qqSessionAliveAt = Date.now() }
+        if (qc === client && settings.qqIdentity === 'account' && auth.getStatus().state === 'loggedIn') {
+          qqSessionAliveAt = Date.now()
+          setQqSessionExpired(false, '下载成功')
+        }
         return r
       } catch (e) {
-        // 账户身份拿不到直链：探活一次，过期则给出可操作提示（重新登录），
-        // 未过期才保留“无下载版权/权益不足”的原始语义（“明明有绿钻却失败”多半是这里）
-        if (qc === client && settings.qqIdentity === 'account') {
+        // 账户身份拿不到直链：探活一次，过期则暂停整个 QQ 队列（任务回队），
+        // 未过期才保留“无下载版权/权益不足”的原始语义（“明明有绿钻却失败”多半是这里）。
+        // 未登录（cookie 文件不存在）没有会话可判，不能把任何失败都升级成「登录已过期」。
+        if (qc === client && settings.qqIdentity === 'account' && auth.getStatus().state === 'loggedIn') {
           // 已确认过期则不再重复探活（否则每首失败歌都多打一次需登录接口，失败越多请求越多）
           if (qqSessionExpired) {
-            throw new Error('QQ 登录已过期（接口已失效，故直链取不到）。请在左下角重新登录后重试')
+            pauseQqDownloads()
+            throw new Error('QQ 登录已过期（接口已失效，故直链取不到）。请在左下角重新登录后继续（登录后会自动续下）')
           }
           if (Date.now() - qqSessionAliveAt < QQ_SESSION_PROBE_TTL_MS) throw await qqNoUrlError(e) // 刚探活过：保留原“无版权/权益不足”语义
+          const gen = qqAuthGen
           const alive = await qqSessionAlive()
           if (!alive) {
-            qqSessionExpired = true
-            throw new Error('QQ 登录已过期（接口已失效，故直链取不到）。请在左下角重新登录后重试')
+            // 探活期间换了凭证/身份：旧结论作废，保留本次失败的原语义（重试即可用新凭证）
+            if (gen !== qqAuthGen || settings.qqIdentity !== 'account' || auth.getStatus().state !== 'loggedIn') {
+              throw await qqNoUrlError(e)
+            }
+            setQqSessionExpired(true, '下载失败探活')
+            pauseQqDownloads()
+            throw new Error('QQ 登录已过期（接口已失效，故直链取不到）。请在左下角重新登录后继续（登录后会自动续下）')
           }
           qqSessionAliveAt = Date.now()
         }
@@ -455,6 +541,9 @@ export function createApp(deps: AppDeps) {
   })
   queue.on('jobFailed', (j) => emitEvent('dl:failed', { ...j }))
   queue.on('jobCancelled', (j) => emitEvent('dl:cancelled', { ...j }))
+  // 暂停/恢复（当前仅 QQ 登录过期会触发）：渲染侧据此显示/收起「下载已暂停」提示
+  queue.on('paused', (p) => emitEvent('dl:paused', p))
+  queue.on('resumed', (p) => emitEvent('dl:resumed', p))
 
   // 网易云 wrapper：ID 校验（netease 接口以数值 id 查询，非数值直接失败，不进下载），
   // 其余差异仅三个参数化点（直链 br 逐档降级 / 扩展名 / 元数据），复用共享骨架。
@@ -676,6 +765,7 @@ export function createApp(deps: AppDeps) {
     settingsSet: (patch: Partial<Settings>) => {
       // 逐字段白名单校验：空/非法目录与越界枚举会让下载直接崩（mkdir('')/QUALITY_MAP[q]=undefined），
       // 渲染侧是文本框输入，不能只信类型标注。
+      const prevQqIdentity = settings.qqIdentity
       const next: Settings = { ...settings }
       if (isValidQuality(patch.quality)) next.quality = patch.quality
       if (isValidLyricMode(patch.lyricMode)) next.lyricMode = patch.lyricMode
@@ -687,6 +777,12 @@ export function createApp(deps: AppDeps) {
       next.concurrency = clampConcurrency(patch.concurrency ?? settings.concurrency, settings.concurrency)
       settings = next
       queue.setConcurrency(settings.concurrency)
+      // 下载身份切换：改匿名后下载不再需要登录（恢复被过期暂停的 QQ 队列）；
+      // 改回账户且登录已失效则重新暂停，避免排队的歌一启动就整批失败
+      if (prevQqIdentity !== settings.qqIdentity) {
+        if (settings.qqIdentity === 'anon') queue.resume('qq')
+        else if (qqSessionExpired) pauseQqDownloads()
+      }
       saveSettings(settingsFile, settings)
       return settings
     },
@@ -694,33 +790,44 @@ export function createApp(deps: AppDeps) {
     authPoll: () => auth.poll(),
     authWaitResult: async (ms: number) => {
       const res = await auth.waitForResult(ms)
-      if (res.ok) { qqSessionExpired = false; qqSessionAliveAt = 0 }
+      if (res.ok) {
+        qqAuthGen++
+        qqSessionAliveAt = 0
+        setQqSessionExpired(false, '重新登录成功')
+        queue.resume('qq') // 过期期间回队的 QQ 任务自动续下
+      }
       // 失败时把诊断日志路径带进 UI（仅排障用；诊断文件在 userData，不入库、不打印内容）
       if (!res.ok && deps.debugLogFile) return { ok: false, reason: `${res.reason}\n（诊断日志：${deps.debugLogFile}）` }
       return res
     },
     authImportCookie: (cookie: string) => {
       const ok = auth.importCookie(cookie)
-      if (ok) { qqSessionExpired = false; qqSessionAliveAt = 0 }
+      if (ok) {
+        qqAuthGen++
+        qqSessionAliveAt = 0
+        setQqSessionExpired(false, '重新登录成功')
+        queue.resume('qq')
+      }
       return ok
     },
     authClear: () => {
       auth.clear()
-      qqSessionExpired = false
+      qqAuthGen++
       qqSessionAliveAt = 0
+      setQqSessionExpired(false, '退出登录')
+      // 账户身份下退出登录 = 下载权限没了：暂停等登录；匿名身份不受影响，顺手恢复可能残留的暂停
+      if (settings.qqIdentity === 'account') queue.pause('qq', '已退出 QQ 登录，QQ 下载已暂停；登录后自动继续')
+      else queue.resume('qq')
       return true
     },
-    authStatus: () => {
-      const s = auth.getStatus()
-      // hasEncUin：收藏歌单（CgiGetPlaylistFavInfo）必需；手动导入的 Cookie 没有它，
-      // 渲染侧据此给出精确提示；loginMethod 区分扫码/导入；sessionExpired=下载时探测到会话失效
-      return {
-        loggedIn: s.state === 'loggedIn',
-        uin: s.uin,
-        hasEncUin: !!auth.getEncHostUin(),
-        loginMethod: auth.getLoginMethod(),
-        sessionExpired: qqSessionExpired,
-        diagLog: deps.debugLogFile ?? '',
+    authStatus: () => qqAuthPayload(),
+    /** 主动探活：启动后一次 + 定时器周期调用（见 SESSION_CHECK_MS）；不改变状态，只返回结论 */
+    checkQqSession,
+    /** 清掉定时探活（测试 / 热重载） */
+    dispose: () => {
+      if (sessionTimer) {
+        clearInterval(sessionTimer)
+        sessionTimer = null
       }
     },
     neSearch: (q: string) => neSearch(neClient, q),

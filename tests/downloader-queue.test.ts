@@ -162,6 +162,91 @@ describe('DownloadQueue', () => {
     expect(q.has('b')).toBe(false)
   })
 
+  it('按来源暂停：在途任务回队（不判失败/取消），其它来源继续；恢复后自动续跑', async () => {
+    const attempts = new Map<string, number>()
+    const started: string[] = []
+    const done: string[] = []
+    const failed: string[] = []
+    const cancelled: string[] = []
+    const q = new DownloadQueue({
+      concurrency: 2,
+      rateLimiter: { wait: async () => {} } as any,
+      runner: async (j, _report, signal) => {
+        attempts.set(j.id, (attempts.get(j.id) ?? 0) + 1)
+        started.push(j.id)
+        if (j.source === 'qq' && attempts.get(j.id) === 1) {
+          await new Promise<void>((_resolve, reject) => {
+            signal.addEventListener('abort', () => reject(new Error('aborted')))
+          })
+        }
+      },
+    })
+    const paused: Array<{ source: string; reason: string }> = []
+    const resumed: Array<{ source: string }> = []
+    q.on('paused', (p: { source: string; reason: string }) => paused.push(p))
+    q.on('resumed', (p: { source: string }) => resumed.push(p))
+    q.on('jobDone', (j: DownloadJob) => done.push(j.id))
+    q.on('jobFailed', (j: DownloadJob) => failed.push(j.id))
+    q.on('jobCancelled', (j: DownloadJob) => cancelled.push(j.id))
+
+    q.enqueue([job('q1', 'qq'), job('n1', 'netease'), job('q2', 'qq')])
+    await new Promise((r) => setTimeout(r, 20))
+    expect(started).toEqual(expect.arrayContaining(['q1', 'n1']))
+
+    expect(q.pause('qq', '登录过期')).toBe(true)
+    expect(q.pause('qq', '重复暂停')).toBe(false)
+    await new Promise((r) => setTimeout(r, 20))
+    // 在途 QQ 任务回队，既不失败也不取消；网易云已完成、不受影响
+    expect(cancelled).toEqual([])
+    expect(failed).toEqual([])
+    expect(q.has('q1')).toBe(true)
+    expect(q.has('q2')).toBe(true)
+    expect(done).toEqual(['n1'])
+    expect(paused).toEqual([{ source: 'qq', reason: '登录过期' }])
+
+    expect(q.resume('qq')).toBe(true)
+    expect(q.resume('qq')).toBe(false)
+    await q.waitIdle(1000)
+    expect(done.sort()).toEqual(['n1', 'q1', 'q2'])
+    expect(failed).toEqual([])
+    expect(cancelled).toEqual([])
+    expect(resumed).toEqual([{ source: 'qq' }])
+  })
+
+  it('暂停在入队前生效：只拦该来源，其它来源照常调度，恢复后补跑', async () => {
+    const started: string[] = []
+    const q = new DownloadQueue({
+      concurrency: 1,
+      rateLimiter: { wait: async () => {} } as any,
+      runner: async (j) => { started.push(j.id) },
+    })
+    q.pause('qq', '登录过期')
+    q.enqueue([job('q1', 'qq'), job('n1', 'netease'), job('n2', 'netease')])
+    await new Promise((r) => setTimeout(r, 20))
+    expect(started).toEqual(['n1', 'n2'])
+    q.resume('qq')
+    await q.waitIdle(1000)
+    expect(started).toEqual(['n1', 'n2', 'q1'])
+  })
+
+  it('暂停期间取消任务：从队列移除并广播 cancelled（幂等）', async () => {
+    const started: string[] = []
+    const cancelled: string[] = []
+    const q = new DownloadQueue({
+      concurrency: 1,
+      rateLimiter: { wait: async () => {} } as any,
+      runner: async (j) => { started.push(j.id) },
+    })
+    q.on('jobCancelled', (j: DownloadJob) => cancelled.push(j.id))
+    q.pause('qq', '登录过期')
+    q.enqueue([job('q1', 'qq')])
+    expect(q.cancel('q1')).toBe(true)
+    expect(q.cancel('q1')).toBe(false)
+    expect(q.has('q1')).toBe(false)
+    expect(cancelled).toEqual(['q1'])
+    expect(started).toEqual([])
+  })
+
   it('入队即广播 jobQueued：并发已满时排队中的任务也能被渲染侧看到', async () => {
     let release!: () => void
     const gate = new Promise<void>((r) => { release = r })

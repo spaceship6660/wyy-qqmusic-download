@@ -242,6 +242,10 @@ function createWindow(): void {
 
 app.whenReady().then(() => {
   createWindow()
+  // 启动后尽早校验一次 QQ 登录态：定时器 2 分钟一跳，别让用户等到第一次下载失败才知道过期
+  setTimeout(() => {
+    void appInstance.checkQqSession().catch(() => {})
+  }, 5000).unref()
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })

@@ -31,7 +31,8 @@ const HANDLER_CHANNELS = new Set<string>([
   'fs:openDir', 'unlock:run',
 ])
 const EVENT_CHANNELS = new Set<string>([
-  'dl:queued', 'dl:jobStart', 'dl:progress', 'dl:done', 'dl:failed', 'dl:cancelled', 'ne:authChanged',
+  'dl:queued', 'dl:jobStart', 'dl:progress', 'dl:done', 'dl:failed', 'dl:cancelled',
+  'dl:paused', 'dl:resumed', 'qq:authChanged', 'ne:authChanged',
 ])
 
 const api = {

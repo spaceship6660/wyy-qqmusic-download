@@ -103,6 +103,8 @@ export const useDownloadStore = defineStore('download', {
     loggedIn: false,
     uin: '',
     neLoggedIn: false,
+    /** QQ 下载暂停原因（登录过期/退出登录时主进程会暂停 QQ 来源；空=未暂停） */
+    qqPausedReason: '' as string,
   }),
   actions: {
     setTracks(t: UiTrack[], source?: 'qq' | 'netease') {
@@ -148,6 +150,7 @@ export const useDownloadStore = defineStore('download', {
     setLyricMode(m: UiLyricMode) { this.lyricMode = m },
     setLogin(ok: boolean, uin: string) { this.loggedIn = ok; this.uin = uin },
     setNeLogin(ok: boolean) { this.neLoggedIn = ok },
+    setQqPaused(reason: string) { this.qqPausedReason = reason },
     /** 队列事件镜像：主进程推来的 job 快照 → queue 列表（upsert by id）。
      * 顺序即主进程队列顺序：重排队（重试）的任务在主进程是追加到队尾的，
      * 故 failed/done → queued 时移到队尾，而不是原地更新（否则显示顺序与实际执行顺序相反）。 */

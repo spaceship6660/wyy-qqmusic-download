@@ -32,8 +32,36 @@ export class DownloadQueue extends EventEmitter {
   private running = 0
   private idleResolvers: Array<() => void> = []
   private inflight = new Map<string, { ctrl: AbortController; job: DownloadJob }>()
+  // 按来源暂停（QQ 登录过期只停 QQ 任务，网易云不受影响）：停的是调度与在途，不改变任务归属——
+  // 被中止的任务回队等恢复，而不是像 cancel 那样从队列消失。
+  private pausedSources = new Map<DownloadJob['source'], string>()
+  // 本次 abort 是暂停触发的（按 job 记，而非查 pausedSources：暂停后立刻恢复时来源已不再被暂停，
+  // 但仍必须把这次中止按「回队」处理，不能误判成用户取消）
+  private pauseAborted = new Set<string>()
 
   constructor(private deps: QueueDeps) { super() }
+
+  /** 暂停某来源：在途任务中止后回队（不判失败/取消），排队任务原地等待。幂等。 */
+  pause(source: DownloadJob['source'], reason: string): boolean {
+    if (this.pausedSources.has(source)) return false
+    this.pausedSources.set(source, reason)
+    for (const inf of this.inflight.values()) {
+      if (inf.job.source === source) {
+        this.pauseAborted.add(inf.job.id)
+        inf.ctrl.abort()
+      }
+    }
+    this.emit('paused', { source, reason })
+    return true
+  }
+
+  /** 恢复某来源并立即补调度；未被暂停时返回 false（不重复广播）。 */
+  resume(source: DownloadJob['source']): boolean {
+    if (!this.pausedSources.delete(source)) return false
+    this.emit('resumed', { source })
+    this.pump()
+    return true
+  }
 
   /** 运行时调整并发（settingsSet 生效；下限 1）；调高后立刻补调度排队中的任务 */
   setConcurrency(n: number): void {
@@ -58,8 +86,11 @@ export class DownloadQueue extends EventEmitter {
   }
 
   private pump(): void {
-    while (this.running < this.deps.concurrency && this.queue.length > 0) {
-      const job = this.queue.shift()!
+    while (this.running < this.deps.concurrency) {
+      // 跳过被暂停来源的任务：其它来源（如网易云）照常调度，不被 QQ 登录过期连坐
+      const idx = this.queue.findIndex((j) => !this.pausedSources.has(j.source))
+      if (idx < 0) break
+      const [job] = this.queue.splice(idx, 1)
       this.running++
       void this.runJob(job).finally(() => {
         this.running--
@@ -71,10 +102,21 @@ export class DownloadQueue extends EventEmitter {
     }
   }
 
+  /** 暂停/中止后回队：保留原 job 对象与 id，状态回到排队中（队列尾部，与渲染侧 jobQueued 的移尾一致）。 */
+  private requeue(job: DownloadJob): void {
+    job.state = 'queued'
+    job.progress = 0
+    job.error = undefined
+    this.queue.push(job)
+    this.emit('jobQueued', job)
+  }
+
   private async runJob(job: DownloadJob): Promise<void> {
     let finished = false
     const ctrl = new AbortController()
     this.inflight.set(job.id, { ctrl, job })
+    const pausedAbort = (): boolean =>
+      this.pauseAborted.has(job.id) && job.cancelRequested !== true
     const cancelled = (): boolean => job.cancelRequested === true || ctrl.signal.aborted
     const finishCancelled = (): void => {
       finished = true
@@ -86,8 +128,13 @@ export class DownloadQueue extends EventEmitter {
       job.state = 'running'
       this.emit('jobStart', job)
       await this.deps.rateLimiter.wait()
-      if (cancelled()) {
+      if (job.cancelRequested) {
         finishCancelled()
+        return
+      }
+      if (pausedAbort()) {
+        finished = true
+        this.requeue(job)
         return
       }
       const { outputPath } = (await this.deps.runner(job, (pct) => {
@@ -97,13 +144,14 @@ export class DownloadQueue extends EventEmitter {
           this.emit('jobProgress', job)
         }
       }, ctrl.signal)) ?? {}
-      if (cancelled()) {
+      if (job.cancelRequested) {
         // 取消恰好在收尾前到达：按取消算（产物若已落盘保留，不删用户文件），
         // 仍记录 outputPath，便于 UI/日志定位已产出的文件
         job.outputPath = outputPath
         finishCancelled()
         return
       }
+      // 暂停只在 runner 确实没跑完时回队；已经返回产物的按完成记账（再次下载会多落一份）
       finished = true
       job.state = 'done'
       job.progress = 100
@@ -111,7 +159,9 @@ export class DownloadQueue extends EventEmitter {
       this.emit('jobDone', job)
     } catch (err) {
       finished = true
-      if (cancelled() || (err instanceof Error && err.name === 'AbortError')) {
+      if (pausedAbort()) {
+        this.requeue(job)
+      } else if (cancelled() || (err instanceof Error && err.name === 'AbortError')) {
         finishCancelled()
       } else {
         job.state = 'failed'
@@ -119,6 +169,7 @@ export class DownloadQueue extends EventEmitter {
         this.emit('jobFailed', job)
       }
     } finally {
+      this.pauseAborted.delete(job.id)
       this.inflight.delete(job.id)
     }
   }

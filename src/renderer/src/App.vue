@@ -952,13 +952,23 @@ async function downloadSelected(): Promise<void> {
   }
 }
 
-function onQqLoginChanged(s: { loggedIn: boolean; uin?: string; hasEncUin?: boolean; loginMethod?: string; sessionExpired?: boolean }): void {
+// QQ 登录态统一入口：LoginButton 主动上报与主进程 qq:authChanged（定时探活/重新登录/退出）
+// 都走这里。只在「已登录 → 未登录」翻转时清歌单、只在「未登录 → 已登录」时刷新，避免同一状态
+// 被两个来源各应用一遍时重复打网络请求。
+function applyQqAuth(s: { loggedIn: boolean; uin?: string; hasEncUin?: boolean; loginMethod?: string; sessionExpired?: boolean; diagLog?: string }): void {
+  const wasLoggedIn = store.loggedIn
+  const prevUin = store.uin
+  const wasExpired = qqSessionExpired.value
   store.setLogin(s.loggedIn, s.uin ?? '')
   qqHasEncUin.value = !!s.hasEncUin
   qqLoginMethod.value = s.loginMethod ?? ''
   qqSessionExpired.value = !!s.sessionExpired
-  if (s.loggedIn) void refreshQqPlaylists().catch(() => {})
-  else {
+  if (s.diagLog) diagLogPath.value = s.diagLog
+  // 首次登录 / 换号 / 过期后重新登录：歌单要按新凭证重取；同一状态的重复上报不重复打网络
+  if (s.loggedIn && (!wasLoggedIn || s.uin !== prevUin || (wasExpired && !s.sessionExpired))) {
+    void refreshQqPlaylists().catch(() => {})
+  }
+  if (!s.loggedIn && wasLoggedIn) {
     qqCreated.value = []
     qqFav.value = []
     clearSongsCache('qq')
@@ -967,6 +977,10 @@ function onQqLoginChanged(s: { loggedIn: boolean; uin?: string; hasEncUin?: bool
       songsView.value = null
     }
   }
+}
+
+function onQqLoginChanged(s: Parameters<typeof applyQqAuth>[0]): void {
+  applyQqAuth(s)
 }
 
 /** 网易云登录/退出（侧栏入口；扫码开窗，关闭后靠 ne:authChanged 回调刷新） */
@@ -1012,12 +1026,14 @@ function onNeAuthChanged(): void {
 // ---------- 启动 ----------
 onMounted(() => {
   void api.invoke('auth:status').then((s: any) => {
-    store.setLogin(!!s?.loggedIn, s?.uin ?? '')
-    qqHasEncUin.value = !!s?.hasEncUin
-    qqLoginMethod.value = s?.loginMethod ?? ''
-    qqSessionExpired.value = !!s?.sessionExpired
-    if (typeof s?.diagLog === 'string') diagLogPath.value = s.diagLog
-    if (s?.loggedIn) void refreshQqPlaylists().catch(() => {})
+    applyQqAuth({
+      loggedIn: !!s?.loggedIn,
+      uin: s?.uin ?? '',
+      hasEncUin: !!s?.hasEncUin,
+      loginMethod: s?.loginMethod ?? '',
+      sessionExpired: !!s?.sessionExpired,
+      diagLog: typeof s?.diagLog === 'string' ? s.diagLog : undefined,
+    })
   })
   void api.invoke('ne:auth:status').then((s: any) => {
     store.setNeLogin(!!s?.loggedIn)
@@ -1033,15 +1049,23 @@ onMounted(() => {
   api.on('dl:progress', store.onQueueEvent)
   api.on('dl:done', store.onQueueEvent)
   api.on('dl:cancelled', store.onQueueEvent)
-  api.on('dl:failed', (job: any) => {
-    store.onQueueEvent(job)
-    // QQ 账户下载失败可能被主进程判定为登录过期：刷新 auth:status 让左下显示“重新登录”
-    if (job?.source === 'qq') {
-      void api.invoke('auth:status').then((s: any) => {
-        qqSessionExpired.value = !!s?.sessionExpired
-      })
-    }
+  api.on('dl:failed', store.onQueueEvent)
+  // 主进程在登录过期时暂停 QQ 来源（在途回队、排队不动），恢复登录后自动继续
+  api.on('dl:paused', (p: any) => {
+    if (p?.source === 'qq') store.setQqPaused(typeof p?.reason === 'string' && p.reason ? p.reason : 'QQ 登录已过期，QQ 下载已暂停；重新登录后自动继续')
   })
+  api.on('dl:resumed', (p: any) => {
+    if (p?.source === 'qq') store.setQqPaused('')
+  })
+  // 主动探活/重新登录/退出登录都会广播：左下角「登录已过期」不必等下一次下载失败才更新
+  api.on('qq:authChanged', (s: any) => applyQqAuth({
+    loggedIn: !!s?.loggedIn,
+    uin: s?.uin ?? '',
+    hasEncUin: !!s?.hasEncUin,
+    loginMethod: s?.loginMethod ?? '',
+    sessionExpired: !!s?.sessionExpired,
+    diagLog: typeof s?.diagLog === 'string' ? s.diagLog : undefined,
+  }))
   api.on('ne:authChanged', () => onNeAuthChanged())
 })
 
@@ -1084,6 +1108,7 @@ const subActive = (source: 'qq' | 'netease', group?: 'created' | 'fav' | 'liked'
       <DownloadFloatCard
         :jobs="activeJobs"
         :collapsed="dlCardCollapsed"
+        :paused-reason="store.qqPausedReason"
         @toggle="dlCardCollapsed = !dlCardCollapsed"
         @open="goTab('download')"
         @cancel="(id: string) => api.invoke('dl:cancel', { jobId: id })"

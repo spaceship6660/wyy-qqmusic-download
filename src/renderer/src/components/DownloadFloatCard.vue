@@ -3,7 +3,7 @@ import type { UiQueueJob } from '../stores/download'
 
 // 侧栏下载卡：挂在左侧导航下方空白区（不再悬浮挡内容）。
 // 有排队/进行中任务时常驻；可收起成一条细栏（下载不中断），点标题进我的下载。
-defineProps<{ jobs: UiQueueJob[]; collapsed: boolean }>()
+defineProps<{ jobs: UiQueueJob[]; collapsed: boolean; pausedReason?: string }>()
 const emit = defineEmits<{ toggle: []; open: []; cancel: [id: string] }>()
 
 function stateText(j: UiQueueJob): string {
@@ -18,7 +18,7 @@ function stateText(j: UiQueueJob): string {
     <!-- 收起态：一条细栏 -->
     <button v-if="collapsed" class="side-dl-slim" title="展开下载列表" @click="emit('toggle')">
       <span class="side-dl-dot"></span>
-      <span class="side-dl-count">下载 {{ jobs.length }}</span>
+      <span class="side-dl-count">下载 {{ jobs.length }}{{ pausedReason ? ' · 已暂停' : '' }}</span>
       <span class="side-dl-arrow">›</span>
     </button>
 
@@ -28,6 +28,7 @@ function stateText(j: UiQueueJob): string {
         <span class="side-dl-title" title="前往我的下载" @click="emit('open')">下载中（{{ jobs.length }}）</span>
         <button class="side-dl-btn" @click="emit('toggle')">收起</button>
       </div>
+      <div v-if="pausedReason" class="side-dl-paused">{{ pausedReason }}</div>
       <div class="side-dl-list">
         <div v-for="j in jobs" :key="j.id" class="side-dl-row">
           <div class="side-dl-name" :title="j.artist ? `${j.name} - ${j.artist}` : j.name">{{ j.name }}</div>
@@ -106,6 +107,14 @@ function stateText(j: UiQueueJob): string {
   cursor: pointer;
 }
 .side-dl-btn:hover { border-color: #31c27c; color: #31c27c; }
+.side-dl-paused {
+  padding: 6px 8px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #8a6100;
+  background: #fff7e0;
+  border-bottom: 1px solid #f0d58a;
+}
 .side-dl-list { max-height: 220px; overflow-y: auto; padding: 6px 8px 8px; display: flex; flex-direction: column; gap: 8px; }
 .side-dl-row { display: flex; flex-direction: column; gap: 3px; font-size: 12px; min-width: 0; }
 .side-dl-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #333; }
