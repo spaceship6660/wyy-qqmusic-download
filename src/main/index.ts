@@ -26,6 +26,11 @@ try {
   // 诊断文件写失败（只读目录等）不影响使用
 }
 
+// 应用图标：dev 下取仓库 build/（out/main/../../build）；打包后由 extraResources 放到 resources/
+const appIcon = app.isPackaged
+  ? join(process.resourcesPath, 'icon.png')
+  : join(__dirname, '../../build/icon.png')
+
 // 下载目录绝对化（2026-09-06 实机：默认 'downloads' 是相对路径，相对打包 exe 的
 // 工作目录落盘——用户找不到文件、「打开目录」无反应）。相对/空值 → 系统「下载」目录下。
 function ensureAbsoluteDir(v: string, fallbackName: string): string {
@@ -169,7 +174,7 @@ ipcMain.handle('ne:auth:open', async () => {
   for (const w of BW.getAllWindows()) {
     if (w.webContents.getURL().startsWith('https://music.163.com')) w.destroy()
   }
-  const win = new BW({ width: 900, height: 700, autoHideMenuBar: true })
+  const win = new BW({ width: 900, height: 700, autoHideMenuBar: true, icon: appIcon })
   // 远程登录页：禁止弹窗，并限制导航停留在 163 域内（防被带到任意来源）。
   // 注意用精确域/subdomain 判定：`endsWith('163.com')` 会放过 evil163.com。
   const is163Host = (host: string): boolean => host === '163.com' || host.endsWith('.163.com')
@@ -213,6 +218,7 @@ function createWindow(): void {
   const win = new BrowserWindow({
     width: 1080,
     height: 820,
+    icon: appIcon,
     autoHideMenuBar: true,
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
