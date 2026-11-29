@@ -29,6 +29,10 @@ import { safeName, uniquePath } from './fsUtils'
 import type { AlbumBundle, AlbumPage } from './albumBundle'
 import { albumRootDir, albumTrackDir, trackBaseName, trackPad } from './albumBundle'
 import { AlbumPackager, albumKey, renderCue } from './albumPackaging'
+import { appendToWmpPlaylist, listWmpPlaylists, resolveWmpTarget } from './wmpPlaylists'
+import type { WmpTarget, WmpTargetRequest } from './wmpPlaylists'
+import { createDownloadHistory } from './downloadHistory'
+import type { HistoryRecord } from './downloadHistory'
 import { loadSettings, saveSettings, Settings, isValidQuality, isValidLyricMode, isValidIdentity, clampConcurrency } from './settings'
 
 export interface AppDeps {
@@ -42,6 +46,10 @@ export interface AppDeps {
   neCdnFallbackUrls?: (url: string) => string[]
   /** QQ 登录态主动探活间隔（ms；0=关闭定时器，测试用）。默认 2 分钟。 */
   sessionCheckMs?: number
+  /** WMP 歌单目录（默认由 index.ts 用 app.getPath('music') 注入；测试传临时目录） */
+  wmpPlaylistsDir?: string
+  /** 系统「下载」下的默认音乐目录；清空下载路径时回退到这里 */
+  defaultDownloadDir?: string
 }
 
 /** 封面 mime 按魔数嗅探（T8 评审项：不硬编码 jpeg；PNG 89 50 4E 47 / JPEG FF D8 FF） */
@@ -116,6 +124,8 @@ export function createApp(deps: AppDeps) {
     lyricMode?: Settings['lyricMode']
     source: 'qq' | 'netease'
     album?: AlbumBundle
+    downloadDir?: string
+    playlistTarget?: WmpTarget
   }>()
 
   // 诊断日志 appender（vkey 全档失败现场 / 收藏接口字段史；仅 keys 与有无标记，不记密钥与直链）
@@ -129,6 +139,31 @@ export function createApp(deps: AppDeps) {
     }
     : undefined
 
+  const history = createDownloadHistory(path.join(deps.userDataDir, 'download-history.json'), {
+    onError: (e) => dbgFile?.(`下载历史写入失败：${e instanceof Error ? e.message : String(e)}`),
+  })
+  history.load()
+  const startupHistoryAt = Date.now()
+  const sessionTag = Date.now().toString(36)
+  const toHistory = (j: DownloadJob): HistoryRecord => ({
+    id: j.id,
+    source: j.source,
+    track: {
+      id: j.track.id, name: j.track.name, artist: j.track.artist, album: j.track.album,
+      cover: j.track.cover, trackNo: j.track.trackNo, disc: j.track.disc,
+    },
+    state: j.state as HistoryRecord['state'],
+    progress: j.progress,
+    error: j.error,
+    outputPath: j.outputPath,
+    downgraded: j.downgraded,
+    finalQuality: j.finalQuality,
+    anonFallback: j.anonFallback,
+    playlistNote: j.playlistNote,
+    playlistWarning: j.playlistWarning,
+    stateAt: j.stateAt ?? Date.now(),
+  })
+
   // ---------- 整张专辑的附属文件（spec §5.5 / §5.7） ----------
   // cover 在首个任务完成时写一次（专辑级资源，不等整张下齐）；album.cue 只在**该碟全部曲目落盘后**
   // 才写，且写进该碟自己的目录。目录一律走 albumBundle 的 albumRootDir/albumTrackDir——与
@@ -141,7 +176,7 @@ export function createApp(deps: AppDeps) {
 
   /** 抓并落 cover.jpg。不抛不等于不报：抓取失败只写诊断日志——一首下好的歌不该因为封面拿不到
    *  而被判成下载失败（cover 是附属品，曲目本身已经完好）。 */
-  const writeAlbumCover = async (key: string, b: AlbumBundle): Promise<void> => {
+  const writeAlbumCover = async (key: string, b: AlbumBundle, dir: string): Promise<void> => {
     if (coverWritten.has(key)) return
     if (!b.coverUrl) {
       coverWritten.add(key)   // 这张根本没封面源，登记掉，后续每首不再重复判
@@ -154,7 +189,7 @@ export function createApp(deps: AppDeps) {
     }
     // 扩展名按魔数嗅探结果给（PNG 不能冒充 .jpg）；落专辑根，多碟时不在每个 CDnn 里重复一份
     const ext = cover.mime === 'image/png' ? 'png' : 'jpg'
-    fs.writeFileSync(path.join(albumRootDir(settings.downloadDir, b), `cover.${ext}`), cover.data)
+    fs.writeFileSync(path.join(albumRootDir(dir, b), `cover.${ext}`), cover.data)
     coverWritten.add(key)
   }
 
@@ -163,7 +198,8 @@ export function createApp(deps: AppDeps) {
     const b = job.album
     const out = job.outputPath
     if (!b || !out) return
-    const key = albumKey(b)
+    const dlDir = job.downloadDir ?? settings.downloadDir
+    const key = albumKey(b, dlDir)
     // 记账排在 cover 之前：cover 是网络活、可能失败，而「哪些曲目落了盘」是出 cue 的唯一依据，
     // 一旦被 cover 那次失败一起带走，这一碟就永远配不齐、再也出不了 cue。
     const justCompleted = packager.record(b, {
@@ -173,14 +209,14 @@ export function createApp(deps: AppDeps) {
       ext: path.extname(out).slice(1).toLowerCase(),
       // 原曲名（不是文件名）：文件名过了 safeName，会换掉 / : * 等字符并截断
       title: job.track.name,
-    })
+    }, dlDir)
     try {
-      await writeAlbumCover(key, b)
+      await writeAlbumCover(key, b, dlDir)
     } catch (e) {
       dbgFile?.(`专辑 ${key} cover 写入异常：${e instanceof Error ? e.message : String(e)}`)
     }
     for (const disc of justCompleted) {
-      const text = renderCue(b, packager.cueEntries(b, disc))
+      const text = renderCue(b, packager.cueEntries(b, disc, dlDir))
       // renderCue 回 null = 这一碟不该有 cue（容器播放器索引不了 / 一条条目都没有）：直接跳过。
       // 不能写个空文件占位——0 字节的 album.cue 会让播放器报「无效的 cue」，比没有 cue 更扰民。
       if (!text) {
@@ -189,7 +225,7 @@ export function createApp(deps: AppDeps) {
       }
       try {
         // 同步写：cue 整碟全量覆盖（重试覆写落盘名后必须重写），异步写会让两次重写交错成半截文件
-        fs.writeFileSync(path.join(albumTrackDir(settings.downloadDir, b, disc), 'album.cue'), text, 'utf-8')
+        fs.writeFileSync(path.join(albumTrackDir(dlDir, b, disc), 'album.cue'), text, 'utf-8')
       } catch (e) {
         dbgFile?.(`专辑 ${key} 第 ${disc} 碟 album.cue 写入失败：${e instanceof Error ? e.message : String(e)}`)
       }
@@ -235,9 +271,10 @@ export function createApp(deps: AppDeps) {
     //    同一个函数，这里再拼一遍就会漂成「cue 指向音频不在的目录」，且要到用户加载 cue 才暴露。
     //    disc 回落 discs[0]（而非 1）：单曲没带碟号时，它属于这张专辑的第一碟。
     const bundle = job.album
+    const dlDir = job.downloadDir ?? settings.downloadDir
     const dir = bundle
-      ? albumTrackDir(settings.downloadDir, bundle, job.track.disc ?? bundle.discs[0] ?? 1)
-      : settings.downloadDir
+      ? albumTrackDir(dlDir, bundle, job.track.disc ?? bundle.discs[0] ?? 1)
+      : dlDir
     const name = bundle
       ? bundle.kind === 'playlist' && !bundle.numberTracks
         ? safeName(job.track.name)
@@ -342,6 +379,20 @@ export function createApp(deps: AppDeps) {
       fs.rmSync(dest, { force: true })
       fs.rmSync(lrcPath, { force: true })
       throw e
+    }
+    if (job.playlistTarget) {
+      if (signal?.aborted) return { outputPath: dest }
+      try {
+        const r = await appendToWmpPlaylist(job.playlistTarget, [dest], {
+          backupDir: path.join(deps.userDataDir, 'wmp-backups'),
+        })
+        job.playlistNote = r.added.length
+          ? `${r.created ? '已新建并加入' : '已加入'} ${job.playlistTarget.name}`
+          : `已在 ${job.playlistTarget.name} 中`
+        if (r.warnings.length) job.playlistWarning = r.warnings.join('；')
+      } catch (e) {
+        job.playlistWarning = `歌单写入失败：${e instanceof Error ? e.message : String(e)}`
+      }
     }
     return { outputPath: dest }
   }
@@ -535,12 +586,17 @@ export function createApp(deps: AppDeps) {
     // 但也不能 `void` 一丢了之——async 函数的 reject 没人接就是 unhandled rejection，
     // Node 15+ 默认把它升成进程级崩溃。这里显式接住并落诊断日志。
     if (j.album && j.album.kind !== 'playlist') {
-      const key = albumKey(j.album)
+      const key = albumKey(j.album, j.downloadDir ?? settings.downloadDir)
       writeAlbumExtras(j).catch((e) => dbgFile?.(`专辑 ${key} 附属文件写入失败：${e instanceof Error ? e.message : String(e)}`))
     }
   })
   queue.on('jobFailed', (j) => emitEvent('dl:failed', { ...j }))
   queue.on('jobCancelled', (j) => emitEvent('dl:cancelled', { ...j }))
+  // 历史：终态落盘；重试重新入队时先移除旧记录（任务又活了），终态后按同 id 再写回。
+  queue.on('jobDone', (j) => history.upsert(toHistory(j)))
+  queue.on('jobFailed', (j) => history.upsert(toHistory(j)))
+  queue.on('jobCancelled', (j) => history.upsert(toHistory(j)))
+  queue.on('jobQueued', (j) => history.remove(j.id))
   // 暂停/恢复（当前仅 QQ 登录过期会触发）：渲染侧据此显示/收起「下载已暂停」提示
   queue.on('paused', (p) => emitEvent('dl:paused', p))
   queue.on('resumed', (p) => emitEvent('dl:resumed', p))
@@ -708,8 +764,15 @@ export function createApp(deps: AppDeps) {
       if (kind.kind === 'album') return { kind, ...albumPayload(await fetchAlbumInfo(client, kind.id)) }
       return null
     },
-    enqueue: (payload: { tracks: TrackDTO[]; quality: Settings['quality']; lyricMode?: Settings['lyricMode']; source: 'qq' | 'netease'; album?: AlbumBundle }) => {
-      const { tracks, quality, lyricMode, source, album } = payload
+    enqueue: (payload: { tracks: TrackDTO[]; quality: Settings['quality']; lyricMode?: Settings['lyricMode']; source: 'qq' | 'netease'; album?: AlbumBundle; downloadDir?: string; playlist?: WmpTargetRequest }) => {
+      const { tracks, quality, lyricMode, source, album, downloadDir: rawDir, playlist } = payload
+      if (rawDir && !path.isAbsolute(rawDir)) throw new Error('下载目录必须是绝对路径')
+      const downloadDir = rawDir ? path.resolve(rawDir) : settings.downloadDir
+      let playlistTarget: WmpTarget | undefined
+      if (playlist) {
+        if (!deps.wmpPlaylistsDir) throw new Error('未配置 WMP 歌单目录')
+        playlistTarget = resolveWmpTarget(deps.wmpPlaylistsDir, playlist, '')
+      }
       // 注：质量是每批任务参数，不再回写 settings——持久化职责归 settings:set（renderer 单一事实源）
       // album 整批共用一份：它决定落盘目录（专辑批次还决定 NN 命名），故也随 jobSpecs 登记，
       // 否则重试那次没有它、这首歌掉回平铺根，一张专辑从此裂在两个目录里。
@@ -719,10 +782,10 @@ export function createApp(deps: AppDeps) {
       for (const t of tracks) {
         if (seen.has(t.id)) continue
         seen.add(t.id)
-        const id = `${source}:${t.id}:${++jobSeq}`
-        jobSpecs.set(id, { track: t, quality, lyricMode, source, album })
+        const id = `${sessionTag}:${source}:${t.id}:${++jobSeq}`
+        jobSpecs.set(id, { track: t, quality, lyricMode, source, album, downloadDir, playlistTarget })
         jobs.push({
-          id, source, track: t, quality, lyricMode, album, state: 'queued' as const, progress: 0,
+          id, source, track: t, quality, lyricMode, album, downloadDir, playlistTarget, state: 'queued' as const, progress: 0,
         })
       }
       // spec 登记上限 500（LRU 淘汰最旧；重启后清空，重试需重新勾选）
@@ -737,7 +800,7 @@ export function createApp(deps: AppDeps) {
       // 这里只贡献 trackNo → 碟号；「这一碟该有几首」取自 album.discTotals（专辑真实曲目数），
       // 否则懒加载页只入队了前两首也算「齐」，会写出一份把 10 首专辑呈成 2 首的 cue。
       // playlist 批次不出 cue，也就不需要完成度期望表
-      if (album && album.kind !== 'playlist') packager.plan(album, jobs.map((j) => j.track))
+      if (album && album.kind !== 'playlist') packager.plan(album, jobs.map((j) => j.track), downloadDir)
       queue.enqueue(jobs)
       return true
     },
@@ -754,6 +817,8 @@ export function createApp(deps: AppDeps) {
         quality: spec.quality,
         lyricMode: spec.lyricMode,
         album: spec.album,
+        downloadDir: spec.downloadDir,
+        playlistTarget: spec.playlistTarget,
         state: 'queued' as const,
         progress: 0,
       }])
@@ -761,6 +826,20 @@ export function createApp(deps: AppDeps) {
     },
     /** 取消下载：排队中直接移除，下载中中止传输；找不到（已完成/已取消/不存在）返回 false */
     cancelDownload: (jobId: string) => queue.cancel(jobId),
+    wmpPlaylists: () => deps.wmpPlaylistsDir
+      ? listWmpPlaylists(deps.wmpPlaylistsDir)
+      : { dir: '', exists: false, playlists: [] },
+    wmpResolveTarget: (req: WmpTargetRequest, fallbackName = '') => {
+      if (!deps.wmpPlaylistsDir) throw new Error('未配置 WMP 歌单目录')
+      return resolveWmpTarget(deps.wmpPlaylistsDir, req, fallbackName)
+    },
+    appPaths: () => ({
+      defaultDownloadDir: deps.defaultDownloadDir ?? settings.downloadDir,
+      wmpPlaylistsDir: deps.wmpPlaylistsDir ?? '',
+    }),
+    downloadHistory: () => history.all().map((r) => ({ ...r, stale: r.stateAt < startupHistoryAt })),
+    clearDownloadHistory: () => history.clear(),
+    flushHistory: () => history.flush(),
     settingsGet: () => settings,
     settingsSet: (patch: Partial<Settings>) => {
       // 逐字段白名单校验：空/非法目录与越界枚举会让下载直接崩（mkdir('')/QUALITY_MAP[q]=undefined），
@@ -771,7 +850,10 @@ export function createApp(deps: AppDeps) {
       if (isValidLyricMode(patch.lyricMode)) next.lyricMode = patch.lyricMode
       if (isValidIdentity(patch.qqIdentity)) next.qqIdentity = patch.qqIdentity
       if (isValidIdentity(patch.neIdentity)) next.neIdentity = patch.neIdentity
-      if (typeof patch.downloadDir === 'string' && patch.downloadDir.trim()) next.downloadDir = patch.downloadDir
+      if (typeof patch.downloadDir === 'string') {
+        const v = patch.downloadDir.trim()
+        next.downloadDir = v || (deps.defaultDownloadDir ?? settings.downloadDir)
+      }
       if (typeof patch.decryptOutDir === 'string' && patch.decryptOutDir.trim()) next.decryptOutDir = patch.decryptOutDir
       if (typeof patch.ffmpegPath === 'string') next.ffmpegPath = patch.ffmpegPath
       next.concurrency = clampConcurrency(patch.concurrency ?? settings.concurrency, settings.concurrency)
@@ -825,6 +907,7 @@ export function createApp(deps: AppDeps) {
     checkQqSession,
     /** 清掉定时探活（测试 / 热重载） */
     dispose: () => {
+      history.flush()
       if (sessionTimer) {
         clearInterval(sessionTimer)
         sessionTimer = null

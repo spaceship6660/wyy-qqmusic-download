@@ -26,6 +26,8 @@ const HANDLER_CHANNELS = new Set<string>([
   'ne:dailyCards', 'ne:dailyRec',
   'ne:auth:importCookie', 'ne:auth:status', 'ne:auth:clear', 'ne:auth:open',
   'dl:enqueue', 'dl:retry', 'dl:cancel',
+  'dl:history', 'dl:clearHistory',
+  'wmp:playlists', 'wmp:resolveTarget', 'app:paths',
   'settings:get', 'settings:set',
   'auth:startQr', 'auth:poll', 'auth:waitResult', 'auth:importCookie', 'auth:clear', 'auth:status',
   'fs:openDir', 'unlock:run',

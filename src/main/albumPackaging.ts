@@ -52,8 +52,9 @@ export function renderCue(b: AlbumBundle, entries: CueEntry[]): string | null {
 
 /** 批次键：完成度表与「cover 是否已写过」都用它。两处各拼一遍就会漂成「同 id 的两个源互相顶包」
  *  （QQ 与网易云的 id 命名空间不同：'m1' 与 '1' 都会出现），所以只留这一份算式。 */
-export function albumKey(b: AlbumBundle): string {
-  return `${b.source}:${b.id}`
+export function albumKey(b: AlbumBundle, dir = ''): string {
+  const base = `${b.source}:${b.id}`
+  return dir ? `${base}@${dir.replace(/\//g, '\\').toLowerCase()}` : base
 }
 
 type DoneRec = { fileName: string; ext: string; title: string }
@@ -103,8 +104,8 @@ export class AlbumPackager {
    *  **该碟该有几首**由 b.discTotals 决定：专辑页懒加载、入队往往只是子集，按子集判齐就是
    *  给一张 10 首的专辑写 2 FILE 的 cue。同一个批次多次 plan（先下 2 首、滚完再下 8 首）合并进
    *  同一张期望表——这是「残缺批次之后补齐」这条恢复路径成立的前提。 */
-  plan(b: AlbumBundle, tracks: Array<{ trackNo?: number; disc?: number }>): void {
-    const k = albumKey(b)
+  plan(b: AlbumBundle, tracks: Array<{ trackNo?: number; disc?: number }>, dir = ''): void {
+    const k = albumKey(b, dir)
     const exp = this.expected.get(k) ?? new Map<string, ExpectRec>()
     tracks.forEach((t, i) => {
       // disc 回落 discs[0]（与 runDownloadJob 的落盘目录同一个算式）：两处不一致时
@@ -124,9 +125,9 @@ export class AlbumPackager {
    *  cue 是整碟全量重写，覆写后的新落盘名（'01 a(1).flac'）必须跟着进 cue，
    *  否则 FILE 还指着上一轮的旧文件（spec §5.5「此后任一重试成功都会重写该碟 cue」）。
    *  「齐」只看曲目数，不看容器可否索引：ape 碟照样算齐（record 照报），只是 cueEntries 不给条目。 */
-  record(b: AlbumBundle, c: AlbumCompletion): number[] {
+  record(b: AlbumBundle, c: AlbumCompletion, dir = ''): number[] {
     if (!c.outputPath) return []
-    const k = albumKey(b)
+    const k = albumKey(b, dir)
     const exp = this.expected.get(k)
     const d = this.done.get(k) ?? new Map<string, DoneRec>()
     const slot = this.slotFor(exp, d, c)
@@ -163,8 +164,8 @@ export class AlbumPackager {
    *  或含播放器索引不了的容器（ape/m4a/ogg）→ 返回空，不出 cue。
    *  容器判据复用 renderCue 那份 CUE_CONTAINERS：两处各列一遍会漂成「这里放行的容器在 renderCue 被撤回」，
    *  于是 cue 写不出来、却没有任何一处说为什么。 */
-  cueEntries(b: AlbumBundle, disc: number): CueEntry[] {
-    const k = albumKey(b)
+  cueEntries(b: AlbumBundle, disc: number, dir = ''): CueEntry[] {
+    const k = albumKey(b, dir)
     const exp = this.expected.get(k)
     const d = this.done.get(k)
     if (!exp || !d) return []

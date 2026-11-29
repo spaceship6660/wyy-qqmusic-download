@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { TrackDTO, Quality } from '../qqapi/tracks'
 import type { AlbumBundle } from '../albumBundle'
+import type { WmpTarget } from '../wmpPlaylists'
 
 export type JobState = 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
 
@@ -18,6 +19,11 @@ export interface DownloadJob {
   finalQuality?: Quality    // 实际落档（降级提示回显用）；缺省=未走完直链解析
   anonFallback?: boolean    // 账户直链被拒（CDN 403）后改走匿名成功的标记（渲染器展示灰条）
   album?: AlbumBundle       // 整张专辑批次上下文；缺省 = 平铺下载（现有行为）
+  downloadDir?: string      // 本批下载目录快照；缺省回退 settings.downloadDir
+  playlistTarget?: WmpTarget // 本批目标 WPL；缺省不写
+  playlistNote?: string     // 成功/已在歌单中
+  playlistWarning?: string  // 写失败，不影响 done
+  stateAt?: number          // 最近一次状态变化时间（ms）；进度刷新不改
   cancelRequested?: boolean // 取消标记（可序列化；AbortController 本体不放 job 上，防 IPC 结构化克隆炸）
 }
 
@@ -77,6 +83,7 @@ export class DownloadQueue extends EventEmitter {
 
   enqueue(jobs: DownloadJob[]): void {
     for (const j of jobs) {
+      j.stateAt = Date.now()
       this.queue.push(j)
       // 入队即广播（此前的 bug：排队中的任务要等被调度才 emit jobStart，
       // 渲染侧「下载中」列表在并发已满时看不到后面排队的歌）
@@ -107,6 +114,7 @@ export class DownloadQueue extends EventEmitter {
     job.state = 'queued'
     job.progress = 0
     job.error = undefined
+    job.stateAt = Date.now()
     this.queue.push(job)
     this.emit('jobQueued', job)
   }
@@ -122,10 +130,12 @@ export class DownloadQueue extends EventEmitter {
       finished = true
       job.state = 'cancelled'
       job.error = undefined
+      job.stateAt = Date.now()
       this.emit('jobCancelled', job)
     }
     try {
       job.state = 'running'
+      job.stateAt = Date.now()
       this.emit('jobStart', job)
       await this.deps.rateLimiter.wait()
       if (job.cancelRequested) {
@@ -155,6 +165,7 @@ export class DownloadQueue extends EventEmitter {
       finished = true
       job.state = 'done'
       job.progress = 100
+      job.stateAt = Date.now()
       job.outputPath = outputPath
       this.emit('jobDone', job)
     } catch (err) {
@@ -166,6 +177,7 @@ export class DownloadQueue extends EventEmitter {
       } else {
         job.state = 'failed'
         job.error = err instanceof Error ? err.message : String(err)
+        job.stateAt = Date.now()
         this.emit('jobFailed', job)
       }
     } finally {

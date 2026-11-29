@@ -7,9 +7,11 @@ import SettingsPanel from './components/SettingsPanel.vue'
 import NeteaseTab from './components/NeteaseTab.vue'
 import DecryptTab from './components/DecryptTab.vue'
 import DownloadPage from './components/DownloadPage.vue'
-import DownloadOptions from './components/DownloadOptions.vue'
+import DownloadCard from './components/DownloadCard.vue'
 import DownloadFloatCard from './components/DownloadFloatCard.vue'
-import { useDownloadStore, albumPartialConfirm, albumEnqueuedNotice } from './stores/download'
+import { useDownloadStore, albumPartialConfirm } from './stores/download'
+import { useDownloadCardStore } from './stores/downloadCard'
+import type { DownloadCardRequest } from './stores/downloadCard'
 import type { UiTrack, UiAlbumBundle } from './stores/download'
 import { buildPlaylistBundle, withPlaylistPositions } from './playlistBundle'
 import { api } from './api'
@@ -35,8 +37,8 @@ interface DailyCard {
 
 const tab = ref<Tab>('qq')
 const store = useDownloadStore()
+const card = useDownloadCardStore()
 const q = ref('')
-const queueing = ref(false)
 
 // 歌单数据（登录后加载）
 const qqCreated = ref<QqPlaylist[]>([])
@@ -86,6 +88,7 @@ const activeCount = computed(() => store.queue.filter((j) => j.state === 'queued
 /** 左上浮卡数据源 + 收起态（触发下载时自动展开） */
 const activeJobs = computed(() => store.queue.filter((j) => j.state === 'queued' || j.state === 'running'))
 const dlCardCollapsed = ref(false)
+let noticeTimer: ReturnType<typeof setTimeout> | null = null
 const doneCount = computed(() => store.queue.filter((j) => j.state === 'done' || j.state === 'failed').length)
 const neUid = ref(0)
 const neNickname = ref('')
@@ -321,6 +324,8 @@ async function revalidateSongs(key: string, opts: {
 function goTab(t: Tab): void {
   loadSeq++ // 作废在途的歌曲列表请求，防止慢响应把视图拉回旧列表
   tab.value = t
+  store.resetList()
+  store.setPageContext(null)
   groupView.value = null
   dailyView.value = null
   songsView.value = null
@@ -386,6 +391,7 @@ function cacheSongSearch(text: string, tracks: UiTrack[]): void {
 async function doSearch(force = true): Promise<void> {
   const text = q.value.trim()
   if (!text) return
+  store.setPageContext(null)
   loadSeq++ // 离开歌曲列表视图：作废在途列表请求
   dailyView.value = null
   const my = ++searchSeq
@@ -434,6 +440,7 @@ async function doSearch(force = true): Promise<void> {
 async function albumSearch(): Promise<void> {
   const text = q.value.trim()
   if (!text) return
+  store.setPageContext(null)
   loadSeq++
   const my = ++searchSeq
   dailyView.value = null
@@ -754,6 +761,8 @@ async function openNePlaylist(
 /** 歌单列表页（自建/收藏）：每次进入都重拉，新建/收藏的歌单立刻可见 */
 async function openGroup(source: 'qq' | 'netease', group: 'created' | 'fav'): Promise<void> {
   loadSeq++
+  store.resetList()
+  store.setPageContext(null)
   dailyView.value = null
   songsView.value = null
   albumsView.value = null
@@ -799,6 +808,8 @@ async function openPlaylist(source: 'qq' | 'netease', id: string | number, title
 async function openDaily(source: 'qq' | 'netease'): Promise<void> {
   loadSeq++
   tab.value = source
+  store.resetList()
+  store.setPageContext(null)
   groupView.value = null
   songsView.value = null
   albumsView.value = null
@@ -901,55 +912,56 @@ const albumButtonTitle = computed(() => {
       ? `下载本页已加载的 ${loaded} 首到「${a.dirName || a.name}」文件夹（歌单共 ${a.totalTracks} 首；忽略当前勾选）`
       : `下载全部 ${loaded} 首到「${a.dirName || a.name}」文件夹（忽略当前勾选）`
   }
-  return `下载该专辑${a.totalTracks} 首到专辑子目录（忽略当前勾选；档位按上方选择条）`
+  return `下载该专辑${a.totalTracks} 首到专辑子目录（忽略当前勾选；档位/路径在下载卡片里选）`
 })
 
-/** 整张下载：忽略勾选，把本页**已加载**的全部曲目 + 批次上下文一起入队 → 落专辑子目录，
- *  档位/歌词用当前批次选项（store.quality / store.lyricMode），不另开一套参数。
- *  没翻完时先确认再入队（albumPartialConfirm 说清「这批不会有 album.cue」），
- *  不静默假装下完了整张；也不自动去取没加载的曲目——取剩下那些要翻页请求，超出本功能范围。 */
+/** 当前页面的集合上下文：只用来给「新建歌单」生成默认名；NeteaseTab 的内联页会写 store.pageContext。 */
+function currentContext(): DownloadCardRequest['context'] {
+  if (store.pageContext) return store.pageContext
+  const a = songsView.value?.album
+  if (a) {
+    if (a.kind === 'playlist') return { kind: a.numberTracks ? 'playlist' : 'daily', name: a.name, dirName: a.dirName }
+    return { kind: 'album', name: a.name }
+  }
+  return { kind: 'manual', name: '' }
+}
+
+/** 整张/全部：忽略勾选，把本页已加载的全部曲目连同批次上下文交给下载卡片；
+ *  残缺批次的「这批不会有 cue」说明放进卡片警告区，不再弹第二个 window.confirm。 */
 function enqueueWholeAlbum(album: UiAlbumBundle, tracks: UiTrack[]): void {
-  if (!tracks.length || queueing.value) return
-  if (tracks.length < album.totalTracks && !window.confirm(albumPartialConfirm(album, tracks.length))) return
+  if (!tracks.length) return
   const payloadTracks = album.numberTracks ? withPlaylistPositions(tracks, tracks) : tracks
-  queueing.value = true
-  void api.invoke('dl:enqueue', {
-    tracks: payloadTracks, quality: store.quality, lyricMode: store.lyricMode, source: album.source, album,
-  }).then(() => {
-    listNotice.value = albumEnqueuedNotice(album, tracks.length)
-    // 与勾选下载一致：不跳页，进度看底部工具栏「下载中 N」，左上浮卡自动弹出
-    dlCardCollapsed.value = false
-  }).catch((e: unknown) => {
-    window.alert(e instanceof Error ? e.message : String(e))
-  }).finally(() => {
-    queueing.value = false
+  card.open({
+    source: album.source,
+    tracks: payloadTracks,
+    album,
+    context: album.kind === 'playlist'
+      ? { kind: album.numberTracks ? 'playlist' : 'daily', name: album.name, dirName: album.dirName }
+      : { kind: 'album', name: album.name },
+    whole: true,
+    partial: tracks.length < album.totalTracks
+      ? { loaded: tracks.length, total: album.totalTracks, message: albumPartialConfirm(album, tracks.length) }
+      : undefined,
   })
 }
 
-async function downloadSelected(): Promise<void> {
-  if (queueing.value || selectedCount.value === 0) return
-  queueing.value = true
-  try {
-    const selected = store.tracks.filter((t) => store.selectedIds.has(t.id))
-    if (selected.length) {
-      // 普通歌单页：带歌单批次入队 → 落「歌单名」目录；序号按歌单内位置，不按这次勾选顺序。
-      // 日推勾选单下维持平铺（与既有行为/文档一致）。
-      const viewAlbum = songsView.value?.album
-      const bundle = viewAlbum?.kind === 'playlist' && viewAlbum.numberTracks ? viewAlbum : undefined
-      const tracks = bundle?.numberTracks ? withPlaylistPositions(selected, store.tracks) : selected
-      await api.invoke('dl:enqueue', {
-        tracks, quality: store.quality, lyricMode: store.lyricMode, source: ctxSource.value, album: bundle,
-      })
-      store.clear()
-      // 不跳页：留在当前列表继续勾选，进度看底部工具栏「下载中 N」→ 点进去即到我的下载；
-      // 左上浮卡自动弹出（可收起）
-      dlCardCollapsed.value = false
-    }
-  } catch (e) {
-    window.alert(e instanceof Error ? e.message : String(e))
-  } finally {
-    queueing.value = false
-  }
+/** 勾选下载：把选中的歌（普通歌单页带歌单批次/编号）交给下载卡片，确认后再入队 */
+function downloadSelected(): void {
+  if (selectedCount.value === 0) return
+  const selected = store.tracks.filter((t) => store.selectedIds.has(t.id))
+  if (!selected.length) return
+  const viewAlbum = songsView.value?.album
+  const bundle = viewAlbum?.kind === 'playlist' && viewAlbum.numberTracks ? viewAlbum : undefined
+  const tracks = bundle?.numberTracks ? withPlaylistPositions(selected, store.tracks) : selected
+  card.open({ source: ctxSource.value, tracks, album: bundle, context: currentContext(), whole: false })
+}
+
+function onCardEnqueued(payload: { notice: string }): void {
+  store.clear()
+  store.setNotice(payload.notice)
+  dlCardCollapsed.value = false
+  if (noticeTimer) clearTimeout(noticeTimer)
+  noticeTimer = window.setTimeout(() => store.setNotice(''), 6000)
 }
 
 // QQ 登录态统一入口：LoginButton 主动上报与主进程 qq:authChanged（定时探活/重新登录/退出）
@@ -1043,7 +1055,14 @@ onMounted(() => {
   void api.invoke('settings:get').then((s: any) => {
     if (s?.quality) store.setQuality(s.quality)
     if (s?.lyricMode) store.setLyricMode(s.lyricMode)
+    if (s?.downloadDir) store.setDownloadDir(s.downloadDir)
   })
+  void api.invoke('app:paths').then((p: any) => {
+    if (p?.defaultDownloadDir) store.setDefaultDownloadDir(p.defaultDownloadDir)
+  }).catch(() => {})
+  void api.invoke('dl:history').then((r: any) => {
+    if (Array.isArray(r)) store.hydrateHistory(r)
+  }).catch(() => {})
   api.on('dl:queued', store.onQueueEvent)
   api.on('dl:jobStart', store.onQueueEvent)
   api.on('dl:progress', store.onQueueEvent)
@@ -1069,16 +1088,21 @@ onMounted(() => {
   api.on('ne:authChanged', () => onNeAuthChanged())
 })
 
-const subActive = (source: 'qq' | 'netease', group?: 'created' | 'fav' | 'liked' | 'daily'): boolean => {
-  if (group === 'daily') {
-    return (dailyView.value?.source === source && songsView.value === null)
-      || (songsBack.value?.kind === 'daily' && songsBack.value.source === source)
+/** 侧栏唯一高亮键：任何时刻只可能亮一个；子项亮时父项不亮。 */
+const activeNav = computed(() => {
+  if (tab.value === 'download' || tab.value === 'decrypt' || tab.value === 'settings') return tab.value
+  const src = songsView.value?.source ?? groupView.value?.source ?? dailyView.value?.source ?? (tab.value as 'qq' | 'netease')
+  if (groupView.value) return `${src}:${groupView.value.group}`
+  if (dailyView.value) return `${src}:daily`
+  if (songsView.value) {
+    if (songsView.value.title === '我喜欢的音乐') return `${src}:liked`
+    if (songsBack.value?.kind === 'group') return `${src}:${songsBack.value.group}`
+    if (songsBack.value?.kind === 'daily') return `${src}:daily`
+    return src
   }
-  if (group === 'liked') return songsView.value?.source === source && songsView.value?.title === '我喜欢的音乐'
-  if (group) return groupView.value?.source === source && groupView.value?.group === group
-  return groupView.value === null && dailyView.value === null && songsView.value === null
-    && tab.value === (source === 'qq' ? 'qq' : 'netease')
-}
+  if (albumsView.value) return 'qq'
+  return tab.value
+})
 </script>
 
 <template>
@@ -1086,23 +1110,23 @@ const subActive = (source: 'qq' | 'netease', group?: 'created' | 'fav' | 'liked'
     <aside class="sidebar">
       <h1>音乐下载器</h1>
       <nav>
-        <button :class="{ active: subActive('qq') }" @click="goTab('qq')">QQ 音乐</button>
+        <button :class="{ active: activeNav === 'qq' }" @click="goTab('qq')">QQ 音乐</button>
         <template v-if="store.loggedIn">
-          <button class="sub" :class="{ active: subActive('qq', 'liked') }" @click="openLiked('qq')">· 我喜欢的音乐</button>
-          <button class="sub" :class="{ active: subActive('qq', 'created') }" @click="openGroup('qq', 'created')">· 自建歌单</button>
-          <button class="sub" :class="{ active: subActive('qq', 'fav') }" @click="openGroup('qq', 'fav')">· 收藏的歌单</button>
-          <button class="sub" :class="{ active: subActive('qq', 'daily') }" @click="openDaily('qq')">· 日推</button>
+          <button class="sub" :class="{ active: activeNav === 'qq:liked' }" @click="openLiked('qq')">· 我喜欢的音乐</button>
+          <button class="sub" :class="{ active: activeNav === 'qq:created' }" @click="openGroup('qq', 'created')">· 自建歌单</button>
+          <button class="sub" :class="{ active: activeNav === 'qq:fav' }" @click="openGroup('qq', 'fav')">· 收藏的歌单</button>
+          <button class="sub" :class="{ active: activeNav === 'qq:daily' }" @click="openDaily('qq')">· 日推</button>
         </template>
-        <button :class="{ active: subActive('netease') }" @click="goTab('netease')">网易云</button>
+        <button :class="{ active: activeNav === 'netease' }" @click="goTab('netease')">网易云</button>
         <template v-if="store.neLoggedIn">
-          <button class="sub" :class="{ active: subActive('netease', 'liked') }" @click="openLiked('netease')">· 我喜欢的音乐</button>
-          <button class="sub" :class="{ active: subActive('netease', 'created') }" @click="openGroup('netease', 'created')">· 自建歌单</button>
-          <button class="sub" :class="{ active: subActive('netease', 'fav') }" @click="openGroup('netease', 'fav')">· 收藏的歌单</button>
-          <button class="sub" :class="{ active: subActive('netease', 'daily') }" @click="openDaily('netease')">· 日推</button>
+          <button class="sub" :class="{ active: activeNav === 'netease:liked' }" @click="openLiked('netease')">· 我喜欢的音乐</button>
+          <button class="sub" :class="{ active: activeNav === 'netease:created' }" @click="openGroup('netease', 'created')">· 自建歌单</button>
+          <button class="sub" :class="{ active: activeNav === 'netease:fav' }" @click="openGroup('netease', 'fav')">· 收藏的歌单</button>
+          <button class="sub" :class="{ active: activeNav === 'netease:daily' }" @click="openDaily('netease')">· 日推</button>
         </template>
-        <button :class="{ active: tab === 'download' }" @click="goTab('download')">我的下载</button>
-        <button :class="{ active: tab === 'decrypt' }" @click="goTab('decrypt')">解密</button>
-        <button :class="{ active: tab === 'settings' }" @click="goTab('settings')">设置</button>
+        <button :class="{ active: activeNav === 'download' }" @click="goTab('download')">我的下载</button>
+        <button :class="{ active: activeNav === 'decrypt' }" @click="goTab('decrypt')">解密</button>
+        <button :class="{ active: activeNav === 'settings' }" @click="goTab('settings')">设置</button>
       </nav>
       <!-- 侧栏下载卡：导航下方空白区（有排队/进行中任务时常驻，可收起） -->
       <DownloadFloatCard
@@ -1198,7 +1222,7 @@ const subActive = (source: 'qq' | 'netease', group?: 'created' | 'fav' | 'liked'
           <button
             v-if="songsView.album && store.trackSource === songsView.album.source"
             class="back-btn"
-            :disabled="!store.tracks.length || queueing"
+            :disabled="!store.tracks.length"
             :title="albumButtonTitle"
             @click="enqueueWholeAlbum(songsView.album, store.tracks)"
           >{{ albumButtonLabel }}</button>
@@ -1210,8 +1234,6 @@ const subActive = (source: 'qq' | 'netease', group?: 'created' | 'fav' | 'liked'
         </div>
         <p v-else-if="listLoading" class="loading">加载中…<span class="spinner"></span></p>
         <p v-if="listNotice" class="notice">{{ listNotice }}</p>
-        <!-- 本批下载选项（码率/歌词）：喜欢/歌单/专辑/链接页此前都没有，只能用设置默认值 -->
-        <DownloadOptions v-if="!listLoading || store.tracks.length > 0" :source="songsView.source" />
         <TrackGrid
           :tracks="store.tracks"
           :selected-ids="store.selectedIds"
@@ -1229,7 +1251,6 @@ const subActive = (source: 'qq' | 'netease', group?: 'created' | 'fav' | 'liked'
           <button :class="{ active: searchTab === 'song' }" @click="switchSearchTab('song')">歌曲</button>
           <button :class="{ active: searchTab === 'album' }" @click="switchSearchTab('album')">专辑</button>
         </div>
-        <DownloadOptions source="qq" />
         <p v-if="listNotice" class="notice">{{ listNotice }}</p>
         <TrackGrid
           v-if="searchTab === 'song' && store.trackSource !== 'netease'"
@@ -1260,18 +1281,19 @@ const subActive = (source: 'qq' | 'netease', group?: 'created' | 'fav' | 'liked'
     <footer class="toolbar">
       <button
         class="download-btn"
-        :class="{ active: selectedCount > 0, queueing }"
-        :disabled="selectedCount === 0 || queueing"
+        :class="{ active: selectedCount > 0 }"
+        :disabled="selectedCount === 0"
         @click="downloadSelected"
       >
-        {{ queueing ? '加入队列中…' : `下载选中 (${selectedCount})` }}
-        <span v-if="store.quality" class="q-badge">{{ store.quality }}</span>
+        {{ `下载选中 (${selectedCount})` }}
       </button>
       <span class="ctx-label">{{ ctxSource === 'qq' ? 'QQ' : '网易云' }}{{ songsView ? ' · ' + songsView.title : '' }}</span>
       <button class="count-btn" :class="{ has: activeCount > 0 }" @click="goTab('download')">
         {{ activeCount > 0 ? `下载中 ${activeCount}` : `已完成 ${doneCount}` }}
       </button>
     </footer>
+    <div v-if="store.lastNotice" class="global-notice">{{ store.lastNotice }}</div>
+    <DownloadCard @enqueued="onCardEnqueued" />
   </div>
 </template>
 
@@ -1464,14 +1486,18 @@ body { margin: 0; font-family: system-ui, 'Microsoft YaHei', sans-serif; backgro
 .download-btn:hover:not(:disabled) { filter: brightness(1.08); }
 .download-btn:active:not(:disabled) { transform: translateY(1px); filter: brightness(0.94); }
 .download-btn:disabled { cursor: not-allowed; }
-.download-btn.queueing { background: #2ba367; }
-.q-badge {
-  margin-left: 6px;
-  font-size: 11px;
-  font-weight: 600;
-  background: rgba(255, 255, 255, 0.25);
-  border-radius: 4px;
-  padding: 1px 6px;
+.global-notice {
+  position: fixed;
+  left: 50%;
+  bottom: 64px;
+  transform: translateX(-50%);
+  background: #31c27c;
+  color: #fff;
+  padding: 8px 16px;
+  border-radius: 18px;
+  font-size: 13px;
+  z-index: 40;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .18);
 }
 .ctx-label { font-size: 12px; color: #999; }
 .count-btn {

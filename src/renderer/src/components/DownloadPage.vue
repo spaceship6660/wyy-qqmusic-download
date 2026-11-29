@@ -11,15 +11,17 @@ type DTab = 'all' | 'active' | 'done' | 'error'
 const dtab = ref<DTab>('all')
 const retrying = ref(new Set<string>())
 
-// 「我的下载」页：顶部 tab 分类（全部 / 下载中 / 已完成 / 错误）+ 失败重试
-const active = computed(() => store.queue.filter((j) => j.state === 'queued' || j.state === 'running'))
-const doneList = computed(() => store.queue.filter((j) => j.state === 'done'))
-const errorList = computed(() => store.queue.filter((j) => j.state === 'failed'))
+// 「我的下载」页：顶部 tab 分类（全部 / 下载中 / 已完成 / 错误）+ 失败重试 + 清空历史
+// 顺序统一走 store.orderedQueue（下载中 → 排队中 → 已结束，组内越新越上）
+const active = computed(() => store.orderedQueue.filter((j) => j.state === 'queued' || j.state === 'running'))
+const doneList = computed(() => store.orderedQueue.filter((j) => j.state === 'done'))
+const errorList = computed(() => store.orderedQueue.filter((j) => j.state === 'failed'))
+const hasHistory = computed(() => store.queue.some((j) => j.state === 'done' || j.state === 'failed' || j.state === 'cancelled'))
 const shown = computed<UiQueueJob[]>(() => {
   if (dtab.value === 'active') return active.value
   if (dtab.value === 'done') return doneList.value
   if (dtab.value === 'error') return errorList.value
-  return store.queue
+  return store.orderedQueue
 })
 
 const STATE_TEXT: Record<string, string> = {
@@ -61,13 +63,24 @@ async function cancel(jobId: string): Promise<void> {
     // 通道异常才到这里（找不到任务返回 false 不抛错），忽略
   }
 }
+
+/** 清空历史：只清记录，不删除已下载文件；正在下载/排队中的保留 */
+async function clearHistory(): Promise<void> {
+  if (!window.confirm('只清空下载记录，不删除已下载文件。继续？')) return
+  try {
+    await api.invoke('dl:clearHistory')
+    store.clearHistoryLocal()
+  } catch (e) {
+    window.alert(e instanceof Error ? e.message : String(e))
+  }
+}
 </script>
 
 <template>
   <div class="download-page">
     <header class="top">
       <h2>我的下载</h2>
-      <button v-if="doneList.length" class="ghost" @click="store.clearDone()">清除已完成</button>
+      <button v-if="hasHistory" class="ghost" @click="clearHistory">清空历史</button>
     </header>
 
     <div v-if="store.qqPausedReason" class="paused-banner">{{ store.qqPausedReason }}</div>
@@ -94,13 +107,16 @@ async function cancel(jobId: string): Promise<void> {
           >取消</button>
         </div>
         <div class="bar" v-if="j.state === 'queued' || j.state === 'running'"><div class="bar-inner" :style="{ width: `${Math.min(100, Math.max(0, j.progress))}%` }"></div></div>
-        <div class="foot" v-if="j.error || j.downgraded || j.anonFallback || (j.state === 'done' && j.outputPath) || j.state === 'failed'">
+        <div class="foot" v-if="j.error || j.downgraded || j.anonFallback || j.playlistNote || j.playlistWarning || (j.stale && j.state === 'failed') || (j.state === 'done' && j.outputPath) || j.state === 'failed'">
           <!-- 失败行不标降级：那次产物已被删除，徽标声称的落档没有写进任何文件（匿名兜底那条标的是「试过」，
                失败行仍成立，故不跟着一起收口） -->
           <span v-if="j.downgraded && j.state !== 'failed'" class="downgrade">已降级为 {{ labelForQuality(j.finalQuality) }}</span>
           <span v-if="j.anonFallback" class="anonfb" title="登录态直链被拒，自动改走匿名下载完成">已切匿名下载</span>
+          <span v-if="j.playlistNote" class="pl-note">{{ j.playlistNote }}</span>
+          <span v-if="j.playlistWarning" class="pl-warn">{{ j.playlistWarning }}</span>
           <span v-if="j.error" class="error">{{ j.error }}</span>
-          <button v-if="j.state === 'failed'" class="retry-btn" :disabled="retrying.has(j.id)" @click="retry(j.id)">
+          <span v-if="j.stale && j.state === 'failed'" class="stale">历史记录，需重新勾选下载</span>
+          <button v-if="j.state === 'failed' && !j.stale" class="retry-btn" :disabled="retrying.has(j.id)" @click="retry(j.id)">
             {{ retrying.has(j.id) ? '重试中…' : '重试' }}
           </button>
           <button v-if="j.state === 'done' && j.outputPath" class="open-btn" @click="openDir(j.outputPath)">打开目录</button>
@@ -164,6 +180,9 @@ async function cancel(jobId: string): Promise<void> {
 .foot { display: flex; gap: 10px; font-size: 12px; }
 .downgrade { color: #d9930e; }
 .anonfb { color: #5b8def; }
+.pl-note { color: #31c27c; }
+.pl-warn { color: #d9930e; }
+.stale { color: #999; }
 .error { color: #d32f2f; word-break: break-all; }
 .foot { display: flex; align-items: center; gap: 10px; font-size: 12px; min-height: 22px; }
 .open-btn { margin-left: auto; border: 1px solid #d0d0d0; border-radius: 5px; background: #fff; font-size: 12px; padding: 2px 10px; cursor: pointer; }

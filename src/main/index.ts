@@ -41,6 +41,8 @@ function ensureAbsoluteDir(v: string, fallbackName: string): string {
 const appInstance = createApp({
   userDataDir: app.getPath('userData'),
   debugLogFile: diagLogFile,
+  wmpPlaylistsDir: join(app.getPath('music'), 'Playlists'),
+  defaultDownloadDir: ensureAbsoluteDir('', '音乐下载'),
   emitEvent: (channel, payload) => {
     // webContents.send 同样做结构化克隆：先 JSON 净化，杜绝 DataCloneError
     let safe: unknown
@@ -134,6 +136,12 @@ safeHandle('dl:retry', (payload: { jobId: string }) => appInstance.retryFailed((
 safeHandle('dl:cancel', (payload: { jobId: string }) => appInstance.cancelDownload((payload as any)?.jobId))
 safeHandle('settings:get', () => appInstance.settingsGet())
 safeHandle('settings:set', (patch: unknown) => appInstance.settingsSet(patch as any))
+safeHandle('app:paths', () => appInstance.appPaths())
+safeHandle('wmp:playlists', () => appInstance.wmpPlaylists())
+safeHandle('wmp:resolveTarget', (p: { request?: any; fallbackName?: string }) =>
+  appInstance.wmpResolveTarget(p?.request, p?.fallbackName ?? ''))
+safeHandle('dl:history', () => appInstance.downloadHistory())
+safeHandle('dl:clearHistory', () => appInstance.clearDownloadHistory())
 safeHandle('auth:startQr', () => appInstance.authStartQr())
 safeHandle('auth:poll', () => appInstance.authPoll())
 safeHandle('auth:waitResult', (ms: number) => appInstance.authWaitResult(ms))
@@ -255,6 +263,10 @@ app.whenReady().then(() => {
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
+})
+
+app.on('before-quit', () => {
+  appInstance.dispose()
 })
 
 app.on('window-all-closed', () => {

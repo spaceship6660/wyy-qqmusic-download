@@ -351,3 +351,39 @@ describe('普通歌单批次的残缺确认（0.8.x）', () => {
     expect(msg).toContain('200')
   })
 })
+
+describe('下载排队排序与历史水合（0.9.0）', () => {
+  beforeEach(() => setActivePinia(createPinia()))
+
+  it('排序：running → queued → 终态，组内 stateAt 倒序', () => {
+    const s = useDownloadStore()
+    s.onQueueEvent({ id: 'done1', state: 'done', track: { name: 'a' }, stateAt: 10 })
+    s.onQueueEvent({ id: 'run1', state: 'running', track: { name: 'b' }, stateAt: 20 })
+    s.onQueueEvent({ id: 'done2', state: 'done', track: { name: 'c' }, stateAt: 30 })
+    s.onQueueEvent({ id: 'queue1', state: 'queued', track: { name: 'd' }, stateAt: 40 })
+    expect(s.orderedQueue.map((j) => j.id)).toEqual(['run1', 'queue1', 'done2', 'done1'])
+  })
+
+  it('hydrateHistory 只补缺、标 stale；clearHistoryLocal 只清终态', () => {
+    const s = useDownloadStore()
+    s.onQueueEvent({ id: 'live', state: 'running', track: { name: 'x' }, stateAt: 1 })
+    s.hydrateHistory([
+      { id: 'old', state: 'done', track: { name: 'o', artist: '' }, source: 'qq', progress: 100, stateAt: 2 },
+      { id: 'live', state: 'done', track: { name: 'x', artist: '' }, source: 'qq', progress: 100, stateAt: 2 },
+    ])
+    expect(s.queue.map((j) => j.id).sort()).toEqual(['live', 'old'])
+    expect(s.queue.find((j) => j.id === 'old')?.stale).toBe(true)
+    s.clearHistoryLocal()
+    expect(s.queue.map((j) => j.id)).toEqual(['live'])
+  })
+
+  it('resetList 清空列表/勾选/来源', () => {
+    const s = useDownloadStore()
+    s.setTracks([{ id: 'a', name: 'A', artist: '', album: '', cover: '' }], 'qq')
+    s.toggle('a')
+    s.resetList()
+    expect(s.tracks).toEqual([])
+    expect(s.selectedIds.size).toBe(0)
+    expect(s.trackSource).toBe('')
+  })
+})

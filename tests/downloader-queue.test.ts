@@ -262,4 +262,37 @@ describe('DownloadQueue', () => {
     release()
     await q.waitIdle(3000)
   })
+
+  it('stateAt 只在状态变化时更新，进度不更新', async () => {
+    vi.useFakeTimers()
+    try {
+      const q = new DownloadQueue({
+        concurrency: 1,
+        rateLimiter: { wait: async () => {} } as any,
+        runner: async (_job, report) => {
+          report(30)
+          await new Promise((r) => setTimeout(r, 1000))
+          report(60)
+          await new Promise((r) => setTimeout(r, 1000))
+          return { outputPath: 'x' }
+        },
+      })
+      const j = job('s1')
+      q.enqueue([j])
+      const t0 = j.stateAt
+      expect(typeof t0).toBe('number')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(j.state).toBe('running')
+      const t1 = j.stateAt
+      expect(t1).toBeGreaterThanOrEqual(t0!)
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(j.progress).toBeGreaterThan(0)
+      expect(j.stateAt).toBe(t1)
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(j.state).toBe('done')
+      expect(j.stateAt).toBeGreaterThanOrEqual(t1!)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

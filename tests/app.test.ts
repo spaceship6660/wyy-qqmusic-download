@@ -236,7 +236,7 @@ afterEach(async () => {
   for (const e of list) fs.rmSync(e.dir, { recursive: true, force: true })
 })
 
-async function makeEnv(opts: { concurrency?: number; delayMs?: number; detailBroken?: boolean; purls?: string[]; lyricMode?: string; searchHits?: any[]; deadVkey?: boolean; failFirst?: Record<string, number>; neDeadUrl?: boolean; loginExpired?: boolean; loginDelayMs?: number; detailSizes?: Record<string, number>; neCdnFallbackUrls?: (url: string) => string[]; coverBytes?: Buffer; debugLogFile?: boolean; sessionCheckMs?: number } = {}): Promise<Env> {
+async function makeEnv(opts: { concurrency?: number; delayMs?: number; detailBroken?: boolean; purls?: string[]; lyricMode?: string; searchHits?: any[]; deadVkey?: boolean; failFirst?: Record<string, number>; neDeadUrl?: boolean; loginExpired?: boolean; loginDelayMs?: number; detailSizes?: Record<string, number>; neCdnFallbackUrls?: (url: string) => string[]; coverBytes?: Buffer; debugLogFile?: boolean; sessionCheckMs?: number; wmpPlaylistsDir?: string } = {}): Promise<Env> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'app-t10-'))
   const dl = path.join(dir, 'dl')
   fs.writeFileSync(
@@ -255,6 +255,7 @@ async function makeEnv(opts: { concurrency?: number; delayMs?: number; detailBro
     neCdnFallbackUrls: opts.neCdnFallbackUrls,
     debugLogFile: debugLog,
     sessionCheckMs: opts.sessionCheckMs ?? 0,
+    wmpPlaylistsDir: opts.wmpPlaylistsDir,
     emitEvent: (ch, payload) => {
       const p = payload as { id?: string; outputPath?: string; anonFallback?: boolean; downgraded?: boolean; finalQuality?: Quality; error?: string }
       if (ch === 'dl:jobStart') {
@@ -1647,6 +1648,40 @@ describe('整张专辑的 cover 与 cue 落盘（0.7.0 Task 12）', () => {
     // 其余标签照旧（不是把打标签整步跳了才没有 TRCK 的）
     expect((NodeID3.read(path.join(env.dl, 't1 - S.mp3')) as any).title).toBe('t1')
   })
+
+  it('每批下载目录快照生效：音频/cover/cue 都落本批目录，不落 settings 默认目录', async () => {
+    const env = await makeEnv({ coverBytes: JPEG })
+    const other = path.join(env.dir, 'batch-dir')
+    const album = bundle(1, COVER, { 1: 1 })
+    env.app.enqueue({
+      tracks: [{ id: 'b1', name: 't1', artist: 'S', album: 'A', cover: '', trackNo: 1, disc: 1 }],
+      quality: '320', source: 'qq', album, downloadDir: other,
+    })
+    await waitFor(() => env.events.done >= 1)
+    const root = path.join(other, ROOT)
+    await waitFor(() => fs.existsSync(path.join(root, 'album.cue')) && fs.existsSync(path.join(root, 'cover.jpg')))
+    expect(fs.existsSync(path.join(root, '01 t1.mp3'))).toBe(true)
+    expect(fs.existsSync(path.join(env.dl, ROOT))).toBe(false)
+  })
+
+  it('同一张专辑两批不同目录：完成度互不干扰，各自出 cue', async () => {
+    const env = await makeEnv({ coverBytes: JPEG })
+    const aDir = path.join(env.dir, 'dir-a')
+    const bDir = path.join(env.dir, 'dir-b')
+    const album = bundle(1, COVER, { 1: 1 })
+    const base = { name: 't1', artist: 'S', album: 'A', cover: '', trackNo: 1, disc: 1 }
+    env.app.enqueue({
+      tracks: [{ ...base, id: 'b1' }], quality: '320', source: 'qq', album, downloadDir: aDir,
+    })
+    await waitFor(() => env.events.done >= 1 && fs.existsSync(path.join(aDir, ROOT, 'album.cue')))
+    env.app.enqueue({
+      tracks: [{ ...base, id: 'b2' }], quality: '320', source: 'qq', album, downloadDir: bDir,
+    })
+    await waitFor(() => env.events.done >= 2)
+    await waitFor(() => fs.existsSync(path.join(bDir, ROOT, 'album.cue')))
+    expect(fs.existsSync(path.join(aDir, ROOT, 'album.cue'))).toBe(true)
+    expect(fs.existsSync(path.join(bDir, ROOT, 'album.cue'))).toBe(true)
+  })
 })
 
 // ---------- 0.8.0：日推播放列表落盘 ----------
@@ -1827,4 +1862,85 @@ describe('日推播放列表的曲目命名（0.8.x）', () => {
       expect(fs.readdirSync(path.join(env.dl, dir)).sort()).toEqual(['t1.mp3', 't2.mp3'])
     })
   }
+})
+
+describe('WMP 歌单写入（0.9.0）', () => {
+  it('下载成功写入 WPL；重复路径跳过；失败不写', async () => {
+    const wmp = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'wpl-app-')), 'playlists')
+    fs.mkdirSync(wmp, { recursive: true })
+    const env = await makeEnv({ wmpPlaylistsDir: wmp })
+    env.app.enqueue({
+      tracks: [{ id: 'w1', name: 'w1', artist: 'S', album: 'A', cover: '' }],
+      quality: '320', source: 'qq',
+      playlist: { mode: 'new', name: '测试歌单' },
+    })
+    await waitFor(() => env.events.done >= 1)
+    const file = path.join(wmp, '测试歌单.wpl')
+    expect(fs.existsSync(file)).toBe(true)
+    const s = fs.readFileSync(file, 'utf8')
+    expect(s).toMatch(/<media src="[^"]+w1 - S\.mp3"\/>/)
+    env.app.enqueue({
+      tracks: [{ id: 'w2', name: 'w1', artist: 'S', album: 'A', cover: '' }],
+      quality: '320', source: 'qq',
+      playlist: { mode: 'append', path: file },
+    })
+    await waitFor(() => env.events.done >= 2)
+    expect((fs.readFileSync(file, 'utf8').match(/<media\s/gi) ?? []).length).toBe(2)
+
+    const env2 = await makeEnv({ wmpPlaylistsDir: wmp, deadVkey: true })
+    env2.app.enqueue({
+      tracks: [{ id: 'w3', name: 'w3', artist: 'S', album: 'A', cover: '' }],
+      quality: '320', source: 'qq',
+      playlist: { mode: 'new', name: '失败歌单' },
+    })
+    await waitFor(() => env2.events.failed >= 1)
+    expect(env2.events.failed).toBe(1)
+    expect(fs.existsSync(path.join(wmp, '失败歌单.wpl'))).toBe(false)
+    fs.rmSync(path.dirname(wmp), { recursive: true, force: true })
+  })
+})
+
+describe('下载历史持久化（0.9.0）', () => {
+  it('完成写历史；清空历史不动下载文件', async () => {
+    const env = await makeEnv()
+    env.app.enqueue({
+      tracks: [{ id: 'h1', name: 'h1', artist: 'S', album: 'A', cover: '' }],
+      quality: '320', source: 'qq',
+    })
+    await waitFor(() => env.events.done >= 1)
+    env.app.flushHistory()
+    const hist = env.app.downloadHistory()
+    const done = hist.find((r) => r.state === 'done')!
+    expect(done).toBeTruthy()
+    expect(done.outputPath && fs.existsSync(done.outputPath)).toBe(true)
+    expect(env.app.clearDownloadHistory()).toBe(1)
+    expect(env.app.downloadHistory()).toEqual([])
+    expect(fs.existsSync(done.outputPath!)).toBe(true)
+  })
+
+  it('失败写历史 state=failed', async () => {
+    const env = await makeEnv({ deadVkey: true })
+    env.app.enqueue({
+      tracks: [{ id: 'h2', name: 'h2', artist: 'S', album: 'A', cover: '' }],
+      quality: '320', source: 'qq',
+    })
+    await waitFor(() => env.events.failed >= 1)
+    env.app.flushHistory()
+    expect(env.app.downloadHistory().some((r) => r.state === 'failed')).toBe(true)
+  })
+})
+
+describe('路径 IPC（0.9.0）', () => {
+  it('appPaths/wmpPlaylists 与清空下载目录回默认', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paths-'))
+    const def = path.join(dir, 'default-music')
+    const app = createApp({ userDataDir: dir, defaultDownloadDir: def, sessionCheckMs: 0 })
+    expect(app.wmpPlaylists()).toEqual({ dir: '', exists: false, playlists: [] })
+    expect(app.appPaths()).toEqual({ defaultDownloadDir: def, wmpPlaylistsDir: '' })
+    expect(() => app.wmpResolveTarget({ mode: 'new', name: 'x' }, '')).toThrow(/WMP/)
+    app.settingsSet({ downloadDir: '' })
+    expect(app.settingsGet().downloadDir).toBe(def)
+    app.dispose()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
 })

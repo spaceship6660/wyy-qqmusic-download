@@ -3,6 +3,7 @@ import { defineStore } from 'pinia'
 // 与主进程 Quality 的同集关系由 tests/renderer-store.test.ts 的类型断言把守（那边同时导入两侧，
 // 走 tsc -p tsconfig.json；渲染侧 tsconfig.web 不含 node 类型，直接 import 主进程模块会 TS2591）。
 import type { Quality } from '../qualityOptions'
+import type { DownloadContext } from './downloadCard'
 
 export interface UiTrack {
   id: string; name: string; artist: string; album: string; cover: string
@@ -46,6 +47,28 @@ export interface UiQueueJob {
   name: string; artist: string; error?: string; downgraded?: boolean; anonFallback?: boolean; outputPath?: string
   /** 主进程实际落档（降级文案回显）；string 而非 UiQuality——IPC 快照不经类型检查 */
   finalQuality?: string
+  stateAt?: number
+  playlistNote?: string
+  playlistWarning?: string
+  /** 从历史文件读回的记录：重启后没有 jobSpecs，重试按钮要隐藏 */
+  stale?: boolean
+}
+
+/** 主进程 download-history.json 的形状（track 是对象，不是 UiQueueJob 的顶层 name/artist） */
+export interface UiHistoryRecord {
+  id: string
+  source: string
+  state: string
+  progress: number
+  track?: { name?: string; artist?: string }
+  error?: string
+  outputPath?: string
+  downgraded?: boolean
+  finalQuality?: string
+  anonFallback?: boolean
+  playlistNote?: string
+  playlistWarning?: string
+  stateAt: number
 }
 
 /** 「下载整张」的确认文案（QQ 歌曲页与网易云内联页共用一处措辞，见 App.vue / NeteaseTab.vue：
@@ -105,7 +128,19 @@ export const useDownloadStore = defineStore('download', {
     neLoggedIn: false,
     /** QQ 下载暂停原因（登录过期/退出登录时主进程会暂停 QQ 来源；空=未暂停） */
     qqPausedReason: '' as string,
+    downloadDir: '',
+    defaultDownloadDir: '',
+    lastNotice: '',
+    pageContext: null as DownloadContext | null,
   }),
+  getters: {
+    /** 下载页统一顺序：下载中 → 排队中 → 已结束；组内按最近状态变化时间倒序。
+     *  进度刷新不改 stateAt，所以行不会随百分比来回跳。 */
+    orderedQueue: (state) => {
+      const rank = (s: string): number => (s === 'running' ? 0 : s === 'queued' ? 1 : 2)
+      return [...state.queue].sort((a, b) => rank(a.state) - rank(b.state) || (b.stateAt ?? 0) - (a.stateAt ?? 0))
+    },
+  },
   actions: {
     setTracks(t: UiTrack[], source?: 'qq' | 'netease') {
       this.tracks = t
@@ -156,12 +191,16 @@ export const useDownloadStore = defineStore('download', {
      * 故 failed/done → queued 时移到队尾，而不是原地更新（否则显示顺序与实际执行顺序相反）。 */
     onQueueEvent(job: any) {
       const idx = this.queue.findIndex((q) => q.id === job.id)
+      const prev = idx >= 0 ? this.queue[idx] : undefined
+      const stateChanged = !prev || prev.state !== job.state
       const entry: UiQueueJob = {
         id: job.id, source: job.source ?? 'qq', state: job.state,
         progress: job.progress ?? 0,
         name: job.track?.name ?? '', artist: job.track?.artist ?? '',
         error: job.error, downgraded: job.downgraded, anonFallback: job.anonFallback, outputPath: job.outputPath,
         finalQuality: job.finalQuality,
+        stateAt: stateChanged ? (job.stateAt ?? Date.now()) : (prev?.stateAt ?? job.stateAt ?? Date.now()),
+        playlistNote: job.playlistNote, playlistWarning: job.playlistWarning, stale: false,
       }
       if (idx < 0) {
         this.queue.push(entry)
@@ -174,6 +213,37 @@ export const useDownloadStore = defineStore('download', {
       }
       this.queue[idx] = entry
     },
+    /** 清除已完成/失败/取消的界面记录；正在下载/排队的保留（主进程历史文件由 dl:clearHistory 清） */
+    clearHistoryLocal() {
+      this.queue = this.queue.filter((q) => q.state === 'queued' || q.state === 'running')
+    },
+    /** 启动时把主进程历史映射成 UiQueueJob；同名 id 的实时任务优先，不覆盖 */
+    hydrateHistory(records: UiHistoryRecord[]) {
+      const ids = new Set(this.queue.map((q) => q.id))
+      for (const r of records) {
+        if (ids.has(r.id)) continue
+        this.queue.push({
+          id: r.id, source: r.source, state: r.state, progress: r.progress,
+          name: r.track?.name ?? '', artist: r.track?.artist ?? '',
+          error: r.error, outputPath: r.outputPath, downgraded: r.downgraded,
+          finalQuality: r.finalQuality, anonFallback: r.anonFallback,
+          playlistNote: r.playlistNote, playlistWarning: r.playlistWarning,
+          stateAt: r.stateAt, stale: true,
+        })
+        ids.add(r.id)
+      }
+    },
+    /** 切顶级 tab / 换列表页时清空：防旧歌单的曲目和勾选残留到搜索页 */
+    resetList() {
+      this.tracks = []
+      this.selectedIds = new Set()
+      this.selectedAnchor = ''
+      this.trackSource = ''
+    },
+    setDownloadDir(d: string) { this.downloadDir = d },
+    setDefaultDownloadDir(d: string) { this.defaultDownloadDir = d },
+    setPageContext(c: DownloadContext | null) { this.pageContext = c },
+    setNotice(t: string) { this.lastNotice = t },
     /** 清除已完成/失败的历史记录（进行中与排队中的保留） */
     clearDone() {
       this.queue = this.queue.filter((q) => q.state === 'queued' || q.state === 'running')

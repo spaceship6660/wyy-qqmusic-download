@@ -79,7 +79,11 @@ function setConcurrency(n: number): void {
 function setDir(v: string): void {
   settings.value.downloadDir = v
   if (dirTimer) { clearTimeout(dirTimer); dirTimer = null }
-  dirTimer = setTimeout(() => { dirTimer = null; void api.invoke('settings:set', { downloadDir: v }) }, 400)
+  dirTimer = setTimeout(async () => {
+    dirTimer = null
+    const s: any = await api.invoke('settings:set', { downloadDir: v })
+    if (s?.downloadDir) settings.value.downloadDir = s.downloadDir
+  }, 400)
 }
 
 /** 解密输出目录：与下载目录同款独立防抖（互不清理对方的定时器） */
@@ -161,6 +165,7 @@ function pickDecryptDir(e: Event): void {
             选择目录
             <input type="file" webkitdirectory class="hidden-input" @change="pickDir" />
           </label>
+          <button class="pick-btn" type="button" @click="setDir('')">恢复默认</button>
         </div>
         <div v-if="dirNotice" class="notice">{{ dirNotice }}</div>
       </div>
