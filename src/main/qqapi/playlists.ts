@@ -76,25 +76,47 @@ export async function getUserPlaylists(client: QqClient, uin: string): Promise<Q
   return (data?.v_playlist ?? []).map(summaryOf).filter((p: QqPlaylistDTO | null): p is QqPlaylistDTO => p !== null)
 }
 
+export interface QqFavPage {
+  playlists: QqPlaylistDTO[]
+  more: boolean
+  /** 下一页 offset：按原始返回条数推进，隐藏项被过滤不影响游标 */
+  nextOffset: number
+}
+
 /** 登录用户收藏的歌单（CgiGetPlaylistFavInfo → data.v_list；uin 传加密 UIN）。
- * debug：可选诊断回调，收到首个原始条目时上报其字段名（仅 keys，无隐私数据），
- * 用于 v_list 字段改名时定位（收藏接口历史上从未真实调通过，映射靠兼容兜底）。 */
-export async function getFavPlaylists(client: QqClient, euin: string, debug?: (line: string) => void): Promise<QqPlaylistDTO[]> {
+ * 服务端每页最多回 50 条（size 传 60/200 都一样），由渲染层滚到底按 offset 续拉；
+ * dirShow=0 是 QQ 侧已隐藏的收藏，客户端也不展示（去掉后数量与 QQ 一致）。
+ * debug：可选诊断回调，记录页游标与首条字段名（仅数字/keys，无隐私数据）。 */
+export async function getFavPlaylistsPage(
+  client: QqClient,
+  euin: string,
+  opts: { offset?: number; size?: number } = {},
+  debug?: (line: string) => void,
+): Promise<QqFavPage> {
+  const offset = opts.offset ?? 0
+  const size = Math.min(opts.size ?? 50, 50)
   const data = (await client.postMusicu(
     {
-      req: { module: 'music.musicasset.PlaylistFavRead', method: 'CgiGetPlaylistFavInfo', param: { uin: euin, offset: 0, size: 60 } },
+      req: { module: 'music.musicasset.PlaylistFavRead', method: 'CgiGetPlaylistFavInfo', param: { uin: euin, offset, size } },
     },
     { path: ['req', 'data'] },
   )) as any
   const raw = (data?.v_list ?? []) as any[]
-  if (debug && raw.length > 0) {
-    try {
-      debug(`fav v_list[0] keys: ${Object.keys(raw[0] ?? {}).join(',')}`)
-    } catch {
-      // 诊断失败不影响业务
+  if (debug) {
+    debug(`fav page offset=${offset} raw=${raw.length} more=${data?.hasmore ? 1 : 0} total=${data?.total}`)
+    if (offset === 0 && raw.length > 0) {
+      try {
+        debug(`fav v_list[0] keys: ${Object.keys(raw[0] ?? {}).join(',')}`)
+      } catch {
+        // 诊断失败不影响业务
+      }
     }
   }
-  return raw.map(summaryOf).filter((p: QqPlaylistDTO | null): p is QqPlaylistDTO => p !== null)
+  const playlists = raw
+    .filter((p) => p?.dirShow !== 0)
+    .map(summaryOf)
+    .filter((p: QqPlaylistDTO | null): p is QqPlaylistDTO => p !== null)
+  return { playlists, more: !!data?.hasmore, nextOffset: offset + raw.length }
 }
 
 export interface QqDissInfo {

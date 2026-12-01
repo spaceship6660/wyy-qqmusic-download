@@ -60,6 +60,11 @@ type SongsBack =
   | { kind: 'daily'; source: 'qq' | 'netease' }
 const groupView = ref<{ source: 'qq' | 'netease'; group: 'created' | 'fav' } | null>(null)
 const groupLoading = ref(false)
+/** QQ 收藏歌单滚动分页：进入页面拉第 0 页，滚到底按 nextOffset 续拉 */
+interface FavPlaylistsPage { playlists: QqPlaylist[]; more: boolean; nextOffset: number }
+const qqFavMore = ref(false)
+const qqFavNextOffset = ref(0)
+const qqFavLoading = ref(false)
 /** 歌单列表刷新序号：连点侧栏/手动刷新时，过期响应的收尾不覆盖新请求的状态 */
 let groupSeq = 0
 /** 日推总览页（QQ 4 张卡 / 网易云 3 张卡）；songsView 非空时让位给歌曲页 */
@@ -620,17 +625,45 @@ async function loadMoreSongs(): Promise<void> {
 }
 
 // ---------- 歌单加载（登录后） ----------
-// allSettled：收藏接口挂了不连累自建歌单（反之亦然）；有失败抛给调用方展示原因
+/** 歌单加载（登录后）：自建一次取全；收藏按页取，进入页面只拉第 0 页，滚到底再续拉 */
 async function refreshQqPlaylists(): Promise<void> {
   if (!store.loggedIn) return
   const [created, fav] = await Promise.allSettled([
     api.invoke<QqPlaylist[]>('qq:userPlaylists'),
-    api.invoke<QqPlaylist[]>('qq:favPlaylists'),
+    api.invoke<FavPlaylistsPage>('qq:favPlaylists', { offset: 0 }),
   ])
   if (created.status === 'fulfilled') qqCreated.value = created.value ?? []
-  if (fav.status === 'fulfilled') qqFav.value = fav.value ?? []
+  if (fav.status === 'fulfilled') {
+    qqFav.value = fav.value?.playlists ?? []
+    qqFavMore.value = !!fav.value?.more
+    qqFavNextOffset.value = fav.value?.nextOffset ?? 0
+  }
   const firstErr = created.status === 'rejected' ? created.reason : fav.status === 'rejected' ? fav.reason : null
   if (firstErr != null) throw firstErr instanceof Error ? firstErr : new Error(String(firstErr))
+}
+
+/** 收藏歌单滚动分页（与「我喜欢的音乐」同款手感）：失败保留游标可重试；
+ * 期间刷新/切页导致 offset 变了就丢弃过期响应，避免把旧页追加到新列表。 */
+async function loadMoreFav(): Promise<void> {
+  if (groupView.value?.source !== 'qq' || groupView.value.group !== 'fav') return
+  if (!qqFavMore.value || qqFavLoading.value) return
+  const requested = qqFavNextOffset.value
+  qqFavLoading.value = true
+  listNotice.value = ''
+  try {
+    const r = await api.invoke<FavPlaylistsPage>('qq:favPlaylists', { offset: requested })
+    if (groupView.value?.source !== 'qq' || groupView.value.group !== 'fav') return
+    if (qqFavNextOffset.value !== requested) return
+    const seen = new Set(qqFav.value.map((p) => p.id))
+    const fresh = (r?.playlists ?? []).filter((p) => !seen.has(p.id))
+    qqFav.value = [...qqFav.value, ...fresh]
+    qqFavMore.value = !!r?.more
+    qqFavNextOffset.value = r?.nextOffset ?? requested
+  } catch (e) {
+    listNotice.value = `加载更多失败（${e instanceof Error ? e.message : String(e)}），可稍后滚动重试`
+  } finally {
+    qqFavLoading.value = false
+  }
 }
 
 /** 拉取网易云 uid + 歌单；失败原因不外抛，写入 nePlaylistError 供 openLiked 精确回显。
@@ -877,11 +910,14 @@ const favHint = computed(() => {
   return '暂无内容'
 })
 
-/** 内容区滚动监听：接近底部时自动加载下一页（用户要求：翻动动态加载） */
+/** 内容区滚动监听：接近底部时自动加载下一页（用户要求：翻动动态加载）。
+ * 歌曲页按歌曲游标续拉；QQ 收藏歌单页按 offset 续拉，其余页面不动。 */
 function onContentScroll(e: Event): void {
   const el = e.target as HTMLElement
-  if (!el || !songsView.value?.cursor) return
-  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 200) void loadMoreSongs()
+  if (!el) return
+  if (el.scrollTop + el.clientHeight < el.scrollHeight - 200) return
+  if (songsView.value?.cursor) void loadMoreSongs()
+  else if (groupView.value?.source === 'qq' && groupView.value.group === 'fav') void loadMoreFav()
 }
 
 // ---------- 下载 ----------
@@ -983,6 +1019,9 @@ function applyQqAuth(s: { loggedIn: boolean; uin?: string; hasEncUin?: boolean; 
   if (!s.loggedIn && wasLoggedIn) {
     qqCreated.value = []
     qqFav.value = []
+    qqFavMore.value = false
+    qqFavNextOffset.value = 0
+    qqFavLoading.value = false
     clearSongsCache('qq')
     if (songsView.value?.source === 'qq' || groupView.value?.source === 'qq') {
       groupView.value = null
@@ -1204,6 +1243,7 @@ const activeNav = computed(() => {
         <div v-else class="empty">
           {{ groupLoading ? '加载中…' : favHint }}
         </div>
+        <p v-if="groupView?.source === 'qq' && groupView.group === 'fav' && qqFavLoading" class="loading">加载中…<span class="spinner"></span></p>
       </section>
       <!-- 歌曲列表页（我喜欢的 / 歌单歌曲 / 链接导入） -->
       <section v-else-if="songsView" class="songs-page">

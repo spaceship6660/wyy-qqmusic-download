@@ -3,7 +3,7 @@ import path from 'node:path'
 import { createQqClient } from './qqapi/client'
 import { searchTracks, getTrackDetail, getSingleTrack, parseLink, fetchPlaylist, fetchAlbumInfo, fetchLyric, searchAlbums, describeTierSizes, availableTiers, TrackDTO, TrackDetail, Quality } from './qqapi/tracks'
 import { getAudioUrl, QUALITY_MAP } from './qqapi/urls'
-import { getUserPlaylists, getFavPlaylists, getDissTracksPage } from './qqapi/playlists'
+import { getUserPlaylists, getFavPlaylistsPage, getDissTracksPage } from './qqapi/playlists'
 import { getQqDailyCards, getQqDaily30, getQqOfficialPlaylist } from './qqapi/recommend'
 import type { QqDailyMode } from './qqapi/recommend'
 import { getLoginUserInfo, isQqLoginExpired } from './qqapi/user'
@@ -731,11 +731,11 @@ export function createApp(deps: AppDeps) {
       const uin = auth.getStatus().uin?.replace(/^o/i, '') ?? ''
       return uin ? getUserPlaylists(client, uin) : []
     },
-    qqFavPlaylists: () => {
+    qqFavPlaylists: (params?: { offset?: number }) => {
       const euin = auth.getEncHostUin()
-      if (!euin) return []
-      // 诊断：收藏接口字段史（v_list 条目键名，仅 keys 无隐私）记入诊断日志，封面映射对不上时定位用
-      return getFavPlaylists(client, euin, dbgFile)
+      if (!euin) return { playlists: [], more: false, nextOffset: params?.offset ?? 0 }
+      // 诊断：收藏接口字段史与页游标（仅数字/keys 无隐私）记入诊断日志，映射/分页对不上时定位用
+      return getFavPlaylistsPage(client, euin, { offset: params?.offset ?? 0 }, dbgFile)
     },
     qqDissTracks: (params: { disstid?: number; dirid?: number; songBegin?: number }) =>
       getDissTracksPage(client, {

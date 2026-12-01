@@ -121,7 +121,7 @@ ${err instanceof Error ? (err.stack ?? '') : ''}
 
 safeHandle('qq:search', (q: string) => appInstance.search(q))
 safeHandle('qq:userPlaylists', () => appInstance.qqUserPlaylists())
-safeHandle('qq:favPlaylists', () => appInstance.qqFavPlaylists())
+safeHandle('qq:favPlaylists', (params?: { offset?: number }) => appInstance.qqFavPlaylists(params))
 safeHandle('qq:dissTracks', (params: { disstid?: number; dirid?: number; songBegin?: number }) => appInstance.qqDissTracks(params))
 safeHandle('qq:dailyCards', () => appInstance.qqDailyCards())
 safeHandle('qq:dailyRec', (mode: any) => appInstance.qqDailyRec(mode))
