@@ -26,6 +26,22 @@ describe('getFavPlaylists 封面兼容', () => {
     expect(list[0].trackCount).toBe(30)
   })
 
+  it('真实 v_list 形态：albumPicUrl 为空串时回退 logo；name 字段作标题', async () => {
+    // 2026-12-01 实机响应：除首条外 albumPicUrl 均为 ""，封面在 logo；标题在 name
+    const client = mockClient({
+      v_list: [
+        { tid: 1, dirId: 202, name: '火箭的每日30首', songnum: 30, albumPicUrl: 'http://y.gtimg.cn/a.jpg', logo: 'http://y.qq.com/cal.jpg' },
+        { tid: 2, dirId: 6, name: '镇站盘点', songnum: 1324, albumPicUrl: '', logo: 'http://qpic.y.qq.com/music_cover/x/600?n=1' },
+        { tid: 3, dirId: 2, name: '妄想症系列', songnum: 10, albumPicUrl: '', logo: 'https://music-file.y.qq.com/songlist/u/x.jpg' },
+      ],
+    })
+    const list = await getFavPlaylists(client, 'EUX')
+    expect(list[0].cover).toBe('http://y.gtimg.cn/a.jpg')
+    expect(list[1].cover).toBe('http://qpic.y.qq.com/music_cover/x/600?n=1')
+    expect(list[2].cover).toBe('https://music-file.y.qq.com/songlist/u/x.jpg')
+    expect(list.map((p) => p.name)).toEqual(['火箭的每日30首', '镇站盘点', '妄想症系列'])
+  })
+
   it('无 euin 时 app 层直接返回空（此处只验 debug 回调收到原始 keys）', async () => {
     const client = mockClient({ v_list: [{ dissid: 1, dissname: 'X', foo_bar: 1 }] })
     const lines: string[] = []

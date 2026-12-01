@@ -29,32 +29,37 @@ export function dissSongToTrack(s: any) {
   }
 }
 
+/** 候选里第一个非空字符串。不能用 ??：v_list 的 albumPicUrl 除首条外都是 "" 占位，
+ * ?? 会在空串处截断，导致有值的 logo 永远选不到（2026-12-01 实机：收藏列表仅首张有封面）。 */
+function firstNonEmpty(...vals: unknown[]): string {
+  for (const v of vals) if (typeof v === 'string' && v) return v
+  return ''
+}
+
 function coverOf(p: any): string {
-  // 收藏接口（v_list）与自建接口（v_playlist）封面字段名不一致，且收藏此前从未真实调通过——
-  // 2026-09-06 用户实机：收藏列表仅首张有图，其余全空。做最大兼容：
+  // 收藏接口（v_list）与自建接口（v_playlist）封面字段名不一致：
   // URL 直链（http 开头直接用，含 diss_cover/cover/logo/pic 等别名）；
   // pmid 短串（pic_mid 等）按 T002 规格拼。
-  const direct = p?.picurl ?? p?.picUrl ?? p?.bigpicUrl ?? p?.coverPicUrl ?? p?.albumPicUrl
-    ?? p?.diss_cover ?? p?.cover ?? p?.logo ?? p?.pic
-  if (typeof direct === 'string' && direct) {
-    if (/^https?:\/\//.test(direct)) return direct
-  }
-  const pmid = p?.pic_mid ?? p?.picmid ?? p?.album_pic_mid ?? p?.cover_mid
-    ?? (typeof direct === 'string' && direct ? direct : '')
-  if (typeof pmid === 'string' && pmid && !/^https?:\/\//.test(pmid)) {
+  const direct = firstNonEmpty(
+    p?.picurl, p?.picUrl, p?.bigpicUrl, p?.coverPicUrl, p?.albumPicUrl,
+    p?.diss_cover, p?.cover, p?.logo, p?.pic,
+  )
+  if (/^https?:\/\//.test(direct)) return direct
+  const pmid = firstNonEmpty(p?.pic_mid, p?.picmid, p?.album_pic_mid, p?.cover_mid, direct)
+  if (pmid && !/^https?:\/\//.test(pmid)) {
     return `https://y.gtimg.cn/music/photo_new/T002R300x300M000${pmid}.jpg`
   }
   return ''
 }
 
 function summaryOf(p: any): QqPlaylistDTO | null {
-  // 真实响应为大写字段（2026-09-06 实测定型）：dirId/dirName/songNum/picUrl；
-  // 兼容小写/收藏列表（v_list）两种命名
+  // 字段命名三套：自建 v_playlist（dirId/dirName/songNum/picUrl）、
+  // 收藏 v_list（tid/name/songnum/logo/albumPicUrl）、旧接口（dissid/dissname/song_cnt）
   const id = p?.tid ?? p?.dirid ?? p?.dirId ?? p?.dissid
   if (!id) return null
   return {
     id: String(id),
-    name: p?.title ?? p?.dirName ?? p?.dissname ?? '',
+    name: firstNonEmpty(p?.title, p?.dirName, p?.name, p?.dissname),
     cover: coverOf(p),
     trackCount: p?.songnum ?? p?.songNum ?? p?.song_cnt ?? p?.songcount ?? 0,
   }
